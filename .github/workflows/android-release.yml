@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   android-release:
+    if: vars.RADAR_SIGNING_READY == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -30,31 +31,27 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Create temporary signing key and build release APK
+      - name: Build release APK with persistent signing key
         shell: bash
+        env:
+          RADAR_KEYSTORE_BASE64: ${{ secrets.RADAR_KEYSTORE_BASE64 }}
+          RADAR_KEYSTORE_PASSWORD: ${{ secrets.RADAR_KEYSTORE_PASSWORD }}
+          RADAR_KEY_ALIAS: ${{ secrets.RADAR_KEY_ALIAS }}
+          RADAR_KEY_PASSWORD: ${{ secrets.RADAR_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          for secret_name in RADAR_KEYSTORE_BASE64 RADAR_KEYSTORE_PASSWORD RADAR_KEY_ALIAS RADAR_KEY_PASSWORD; do
+            if [[ -z "${!secret_name:-}" ]]; then
+              echo "::error::Missing Actions secret: $secret_name. Run scripts/setup-workflow-radar-signing.ps1 once from an authenticated Windows GitHub CLI."
+              exit 1
+            fi
+          done
+
           KEYSTORE_PATH="$RUNNER_TEMP/workflow-radar-release.p12"
-          KEY_PASSWORD="$(openssl rand -hex 24)"
-          echo "::add-mask::$KEY_PASSWORD"
-          keytool -genkeypair -noprompt \
-            -keystore "$KEYSTORE_PATH" \
-            -storetype PKCS12 \
-            -alias workflowradar \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass "$KEY_PASSWORD" \
-            -keypass "$KEY_PASSWORD" \
-            -dname "CN=Workflow Radar, OU=Development, O=Workflow Radar, C=PH"
+          printf '%s' "$RADAR_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
           echo "RADAR_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-          echo "RADAR_KEYSTORE_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-          echo "RADAR_KEY_ALIAS=workflowradar" >> "$GITHUB_ENV"
-          echo "RADAR_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
           export RADAR_KEYSTORE_PATH="$KEYSTORE_PATH"
-          export RADAR_KEYSTORE_PASSWORD="$KEY_PASSWORD"
-          export RADAR_KEY_ALIAS=workflowradar
-          export RADAR_KEY_PASSWORD="$KEY_PASSWORD"
 
           gradle --no-daemon --stacktrace -p android assembleRelease
           cp android/app/build/outputs/apk/release/app-release.apk Workflow-Radar.apk
