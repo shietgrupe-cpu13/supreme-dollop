@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
     private final List<JSONObject> runs = new ArrayList<>();
     private String tokenInMemory = "";
     private String currentFilter = "all";
+    private String selectedRepo = "";
     private EditText tokenField;
     private EditText repositoriesField;
     private TextView messageView;
@@ -96,6 +97,8 @@ public class MainActivity extends Activity {
     private Button loadButton;
     private Button refreshButton;
     private ProgressBar progressBar;
+    private HorizontalScrollView repoSwitchScroll;
+    private LinearLayout repoSwitchRow;
     private final Handler progressHandler = new Handler(Looper.getMainLooper());
     private long progressStartedAt;
     private int progressDone;
@@ -120,6 +123,7 @@ public class MainActivity extends Activity {
         if (!tokenInMemory.isEmpty()) setMessage("Encrypted token loaded. Add repos or discover them.", GREEN);
         repositoriesField.setText(getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("selected_repos", ""));
         restoreRunCache();
+        refreshRepoSwitch();
         if (runs.isEmpty()) showEmptyState("Connect GitHub or add repositories below to see recent runs.");
         else {
             updatedView.setText("Saved results  |  refresh to check GitHub");
@@ -171,9 +175,9 @@ public class MainActivity extends Activity {
         TextView brand = text("WORKFLOW RADAR", 12, MINT, true);
         brand.setLetterSpacing(0.12f);
         header.addView(brand, new LinearLayout.LayoutParams(0, dp(38), 1));
-        TextView badge = text("GITHUB ACTIONS", 10, MUTED, true);
+        TextView badge = text("CONNECT", 10, MINT, true);
         badge.setPadding(dp(11), dp(8), dp(11), dp(8));
-        badge.setBackground(shape(PANEL_ALT, LINE, 24));
+        badge.setBackground(shape(PANEL, LINE, 24));
         header.addView(badge);
         page.addView(header);
 
@@ -183,15 +187,6 @@ public class MainActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(20), dp(8), dp(20), dp(34));
         scroll.addView(content);
-
-        TextView eyebrow = text("YOUR CI, AT A GLANCE", 11, MINT, true);
-        eyebrow.setLetterSpacing(0.1f);
-        content.addView(eyebrow, margin(0, 8, 0, 8));
-        TextView hero = text("A quieter view\nof your builds.", 31, TEXT, true);
-        hero.setLineSpacing(dp(1), 1f);
-        content.addView(hero, margin(0, 0, 0, 8));
-        TextView description = text("Your selected repositories, their recent runs, and artifacts in one calm place.", 14, MUTED, false);
-        content.addView(description, margin(0, 0, 0, 20));
 
         LinearLayout connectCard = card();
         content.addView(connectCard, margin(0, 0, 0, 14));
@@ -239,6 +234,8 @@ public class MainActivity extends Activity {
 
         LinearLayout activityCard = card();
         content.addView(activityCard, margin(0, 0, 0, 14));
+        content.removeView(activityCard);
+        content.addView(activityCard, 0);
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titleStack = new LinearLayout(this);
@@ -252,8 +249,18 @@ public class MainActivity extends Activity {
         refreshButton.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(MINT));
         refreshButton.setCompoundDrawablePadding(dp(5));
         titleRow.addView(refreshButton, new LinearLayout.LayoutParams(dp(104), dp(40)));
-        refreshButton.setOnClickListener(v -> loadRunsFromField());
+        refreshButton.setOnClickListener(v -> refreshCurrentView());
         activityCard.addView(titleRow);
+
+        TextView repoLabel = text("REPOSITORY", 10, MUTED, true);
+        repoLabel.setLetterSpacing(0.08f);
+        activityCard.addView(repoLabel, margin(0, 14, 0, 6));
+        repoSwitchScroll = new HorizontalScrollView(this);
+        repoSwitchScroll.setHorizontalScrollBarEnabled(false);
+        repoSwitchRow = new LinearLayout(this);
+        repoSwitchRow.setOrientation(LinearLayout.HORIZONTAL);
+        repoSwitchScroll.addView(repoSwitchRow);
+        activityCard.addView(repoSwitchScroll, margin(0, 0, 0, 4));
 
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.HORIZONTAL);
@@ -314,6 +321,7 @@ public class MainActivity extends Activity {
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, dp(8), 0, dp(10));
         content.addView(footer);
+        badge.setOnClickListener(v -> scroll.post(() -> scroll.smoothScrollTo(0, connectCard.getTop())));
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         return page;
     }
@@ -333,6 +341,7 @@ public class MainActivity extends Activity {
                 List<String> found = fetchRepositories();
                 runOnUiThread(() -> {
                     repositoriesField.setText(join(found));
+                    refreshRepoSwitch();
                     if (found.isEmpty()) {
                         setBusy(false, "No repositories found for this token.", AMBER);
                         return;
@@ -409,6 +418,8 @@ public class MainActivity extends Activity {
             if (selected.isEmpty()) { setMessage("Select at least one repository to load.", AMBER); return; }
             repositoriesField.setText(join(selected));
             getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit().putString("selected_repos", join(selected)).apply();
+            if (!selected.contains(selectedRepo)) selectedRepo = "";
+            refreshRepoSwitch();
             dialog.dismiss(); startRunLoad(selected);
         }));
         dialog.show();
@@ -421,6 +432,7 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             List<JSONObject> collected = new ArrayList<>();
             List<String> errors = new ArrayList<>();
+            Set<String> successfulRepos = new HashSet<>();
             int succeeded = 0;
             final int total = names.size();
             for (int index = 0; index < total; index++) {
@@ -436,6 +448,7 @@ public class MainActivity extends Activity {
                     JSONObject response = request("/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs?per_page=10");
                     JSONArray items = response.optJSONArray("workflow_runs");
                     succeeded++;
+                    successfulRepos.add(name);
                     if (items == null) continue;
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject run = items.optJSONObject(i);
@@ -454,10 +467,17 @@ public class MainActivity extends Activity {
                 return repoOrder != 0 ? repoOrder : b.optString("created_at").compareTo(a.optString("created_at"));
             });
             final List<JSONObject> latestRuns = collected;
+            final Set<String> refreshedRepos = successfulRepos;
             final int loadedRepos = succeeded;
             runOnUiThread(() -> {
                 if (loadedRepos > 0) {
-                    runs.clear(); runs.addAll(latestRuns); saveRunCache();
+                    List<JSONObject> merged = new ArrayList<>();
+                    for (JSONObject cached : runs) {
+                        if (!refreshedRepos.contains(cached.optString("radarRepo", ""))) merged.add(cached);
+                    }
+                    merged.addAll(latestRuns);
+                    runs.clear(); runs.addAll(merged); saveRunCache();
+                    refreshRepoSwitch();
                     updatedView.setText("Updated " + DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.now()) + "  |  " + loadedRepos + " repos");
                 } else if (!runs.isEmpty()) {
                     updatedView.setText("Offline  |  showing saved results");
@@ -532,8 +552,11 @@ public class MainActivity extends Activity {
     private void renderRuns() {
         if (runList == null) return;
         int active = 0, failed = 0, passed = 0;
+        int repoRunCount = 0;
         List<JSONObject> visible = new ArrayList<>();
         for (JSONObject run : runs) {
+            if (!selectedRepo.isEmpty() && !selectedRepo.equals(run.optString("radarRepo", ""))) continue;
+            repoRunCount++;
             String state = status(run);
             if (state.equals("running") || state.equals("queued")) active++;
             if (state.equals("failure")) failed++;
@@ -544,13 +567,13 @@ public class MainActivity extends Activity {
                     || currentFilter.equals("success") && state.equals("success");
             if (include) visible.add(run);
         }
-        totalValue.setText(String.valueOf(runs.size()));
+        totalValue.setText(String.valueOf(repoRunCount));
         activeValue.setText(String.valueOf(active));
         failedValue.setText(String.valueOf(failed));
         passedValue.setText(String.valueOf(passed));
         runList.removeAllViews();
         if (visible.isEmpty()) {
-            String message = runs.isEmpty() ? "No runs yet. Discover repositories or add one manually." : "No runs match this filter.";
+            String message = repoRunCount == 0 ? (runs.isEmpty() ? "No runs yet. Connect GitHub to get started." : "No recent runs for this repository.") : "No runs match this filter.";
             TextView empty = text(message, 13, MUTED, false);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(18), dp(24), dp(18), dp(24));
@@ -562,7 +585,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < visible.size(); i++) {
             JSONObject run = visible.get(i);
             String repo = run.optString("radarRepo", "Repository");
-            if (!repo.equals(lastRepo)) {
+            if (selectedRepo.isEmpty() && !repo.equals(lastRepo)) {
                 int repoCount = 0;
                 for (JSONObject candidate : visible) if (repo.equals(candidate.optString("radarRepo", ""))) repoCount++;
                 TextView repoHeader = text(repo + "  |  " + repoCount + " recent runs", 12, MINT, true);
@@ -574,10 +597,56 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void refreshRepoSwitch() {
+        if (repoSwitchRow == null) return;
+        List<String> repos = parseNames(repositoriesField.getText().toString());
+        if (repos.isEmpty()) {
+            Set<String> seen = new HashSet<>();
+            for (JSONObject run : runs) {
+                String name = run.optString("radarRepo", "");
+                if (!name.isEmpty() && seen.add(name)) repos.add(name);
+            }
+        }
+        if (!selectedRepo.isEmpty() && !repos.contains(selectedRepo)) selectedRepo = "";
+        repoSwitchRow.removeAllViews();
+        List<String> tabs = new ArrayList<>();
+        tabs.add("");
+        tabs.addAll(repos);
+        for (String repo : tabs) {
+            int count = 0;
+            for (JSONObject run : runs) if (repo.isEmpty() || repo.equals(run.optString("radarRepo", ""))) count++;
+            String base = repo.isEmpty() ? "All repos" : repo.substring(repo.lastIndexOf('/') + 1);
+            TextView chip = text(base + "  " + count, 12, repo.equals(selectedRepo) ? BG : MUTED, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setMaxWidth(dp(190));
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setContentDescription(repo.isEmpty() ? "Show runs from all repositories" : "Show runs from " + repo);
+            chip.setPadding(dp(14), dp(9), dp(14), dp(9));
+            chip.setBackground(shape(repo.equals(selectedRepo) ? MINT : PANEL_ALT, repo.equals(selectedRepo) ? MINT : LINE, 22));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(38));
+            params.rightMargin = dp(7);
+            repoSwitchRow.addView(chip, params);
+            chip.setOnClickListener(v -> {
+                selectedRepo = repo;
+                refreshRepoSwitch();
+                renderRuns();
+            });
+        }
+    }
+
+    private void refreshCurrentView() {
+        List<String> names = new ArrayList<>();
+        if (!selectedRepo.isEmpty()) names.add(selectedRepo);
+        else names.addAll(parseNames(repositoriesField.getText().toString()));
+        if (names.isEmpty()) { setMessage("Choose repositories in Connect first.", AMBER); return; }
+        startRunLoad(names);
+    }
+
     private View runCard(JSONObject run) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(13), dp(14), dp(13));
+        card.setPadding(dp(13), dp(11), dp(13), dp(11));
         card.setBackground(shape(PANEL_ALT, LINE, 15));
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
@@ -592,8 +661,10 @@ public class MainActivity extends Activity {
         bp.leftMargin = dp(8);
         top.addView(badge, bp);
         card.addView(top);
-        TextView repo = text(run.optString("radarRepo", ""), 11, MINT, true);
-        card.addView(repo, margin(0, 8, 0, 2));
+        if (selectedRepo.isEmpty()) {
+            TextView repo = text(run.optString("radarRepo", ""), 11, MINT, true);
+            card.addView(repo, margin(0, 6, 0, 1));
+        }
         String branch = run.optString("head_branch", "branch?");
         String event = run.optString("event", "");
         String detail = "#" + run.optString("run_number", "-") + "  |  " + branch + (event.isEmpty() ? "" : "  |  " + event);
