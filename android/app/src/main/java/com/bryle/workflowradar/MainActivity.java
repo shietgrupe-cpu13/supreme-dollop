@@ -8,6 +8,8 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -19,7 +21,9 @@ import android.security.keystore.KeyProperties;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -58,17 +62,17 @@ import java.util.concurrent.Executors;
 import org.json.JSONException;
 
 public class MainActivity extends Activity {
-    private static final int BG = Color.rgb(10, 17, 24);
-    private static final int PANEL = Color.rgb(18, 29, 41);
-    private static final int PANEL_ALT = Color.rgb(13, 22, 31);
-    private static final int LINE = Color.rgb(42, 59, 75);
-    private static final int TEXT = Color.rgb(239, 246, 252);
-    private static final int MUTED = Color.rgb(151, 168, 185);
-    private static final int MINT = Color.rgb(118, 228, 209);
-    private static final int GREEN = Color.rgb(115, 220, 153);
-    private static final int RED = Color.rgb(255, 130, 141);
-    private static final int BLUE = Color.rgb(126, 184, 255);
-    private static final int AMBER = Color.rgb(255, 198, 110);
+    private static final int BG = Color.rgb(14, 22, 22);
+    private static final int PANEL = Color.rgb(24, 35, 34);
+    private static final int PANEL_ALT = Color.rgb(18, 28, 28);
+    private static final int LINE = Color.rgb(48, 65, 62);
+    private static final int TEXT = Color.rgb(231, 239, 235);
+    private static final int MUTED = Color.rgb(163, 181, 174);
+    private static final int MINT = Color.rgb(166, 220, 201);
+    private static final int GREEN = Color.rgb(164, 211, 181);
+    private static final int RED = Color.rgb(225, 164, 164);
+    private static final int BLUE = Color.rgb(166, 197, 214);
+    private static final int AMBER = Color.rgb(220, 198, 151);
     private static final String KEY_ALIAS = "workflow_radar_pat_key";
     private static final String PREFS = "workflow_radar_secure";
     private static final String RUN_CACHE_PREFS = "workflow_radar_cache";
@@ -91,6 +95,19 @@ public class MainActivity extends Activity {
     private Button findButton;
     private Button loadButton;
     private Button refreshButton;
+    private ProgressBar progressBar;
+    private final Handler progressHandler = new Handler(Looper.getMainLooper());
+    private long progressStartedAt;
+    private int progressDone;
+    private int progressTotal;
+    private String progressLabel = "Loading";
+    private final Runnable progressTicker = new Runnable() {
+        @Override public void run() {
+            if (progressBar == null || progressBar.getVisibility() != View.VISIBLE) return;
+            updateProgressText();
+            progressHandler.postDelayed(this, 1000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -101,10 +118,11 @@ public class MainActivity extends Activity {
         setContentView(buildScreen());
         try { tokenInMemory = readSavedToken(); } catch (Exception ignored) { tokenInMemory = ""; }
         if (!tokenInMemory.isEmpty()) setMessage("Encrypted token loaded. Add repos or discover them.", GREEN);
+        repositoriesField.setText(getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("selected_repos", ""));
         restoreRunCache();
         if (runs.isEmpty()) showEmptyState("Connect GitHub or add repositories below to see recent runs.");
         else {
-            updatedView.setText("Saved results � refresh to check GitHub");
+            updatedView.setText("Saved results  |  refresh to check GitHub");
             renderRuns();
         }
     }
@@ -142,6 +160,14 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(22), dp(12), dp(22), dp(10));
+        ImageView radarIcon = new ImageView(this);
+        radarIcon.setImageResource(R.drawable.ic_radar);
+        radarIcon.setColorFilter(MINT);
+        radarIcon.setPadding(dp(7), dp(7), dp(7), dp(7));
+        radarIcon.setBackground(shape(PANEL, LINE, 13));
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(38), dp(38));
+        iconParams.rightMargin = dp(10);
+        header.addView(radarIcon, iconParams);
         TextView brand = text("WORKFLOW RADAR", 12, MINT, true);
         brand.setLetterSpacing(0.12f);
         header.addView(brand, new LinearLayout.LayoutParams(0, dp(38), 1));
@@ -161,10 +187,10 @@ public class MainActivity extends Activity {
         TextView eyebrow = text("YOUR CI, AT A GLANCE", 11, MINT, true);
         eyebrow.setLetterSpacing(0.1f);
         content.addView(eyebrow, margin(0, 8, 0, 8));
-        TextView hero = text("Every run.\nOne clear view.", 35, TEXT, true);
+        TextView hero = text("A quieter view\nof your builds.", 31, TEXT, true);
         hero.setLineSpacing(dp(1), 1f);
         content.addView(hero, margin(0, 0, 0, 8));
-        TextView description = text("Track builds across your GitHub repositories, including private projects.", 14, MUTED, false);
+        TextView description = text("Your selected repositories, their recent runs, and artifacts in one calm place.", 14, MUTED, false);
         content.addView(description, margin(0, 0, 0, 20));
 
         LinearLayout connectCard = card();
@@ -180,6 +206,9 @@ public class MainActivity extends Activity {
         connectCard.addView(tokenHint, margin(0, 7, 0, 12));
 
         findButton = button("Find repos and load runs", true);
+        findButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_radar, 0, 0, 0);
+        findButton.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(BG));
+        findButton.setCompoundDrawablePadding(dp(7));
         connectCard.addView(findButton, fullButtonParams());
         findButton.setOnClickListener(v -> discoverAndLoad());
         Button clear = button("Clear token", false);
@@ -202,6 +231,9 @@ public class MainActivity extends Activity {
         repositoriesField.setTextColor(TEXT);
         connectCard.addView(repositoriesField, margin(0, 0, 0, 9));
         loadButton = button("Load workflow runs", false);
+        loadButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_refresh, 0, 0, 0);
+        loadButton.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(MINT));
+        loadButton.setCompoundDrawablePadding(dp(7));
         connectCard.addView(loadButton, fullButtonParams());
         loadButton.setOnClickListener(v -> loadRunsFromField());
 
@@ -216,7 +248,10 @@ public class MainActivity extends Activity {
         titleStack.addView(updatedView, margin(0, 4, 0, 0));
         titleRow.addView(titleStack, new LinearLayout.LayoutParams(0, -2, 1));
         refreshButton = button("Refresh", false);
-        titleRow.addView(refreshButton, new LinearLayout.LayoutParams(dp(86), dp(40)));
+        refreshButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_refresh, 0, 0, 0);
+        refreshButton.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(MINT));
+        refreshButton.setCompoundDrawablePadding(dp(5));
+        titleRow.addView(refreshButton, new LinearLayout.LayoutParams(dp(104), dp(40)));
         refreshButton.setOnClickListener(v -> loadRunsFromField());
         activityCard.addView(titleRow);
 
@@ -261,14 +296,21 @@ public class MainActivity extends Activity {
         messageView = text("Ready", 11, MUTED, false);
         messageView.setMinHeight(dp(22));
         activityCard.addView(messageView, margin(0, 0, 0, 8));
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressBar.setVisibility(View.GONE);
+        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(MINT));
+        progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(LINE));
+        activityCard.addView(progressBar, margin(0, 0, 0, 10));
         runList = new LinearLayout(this);
         runList.setOrientation(LinearLayout.VERTICAL);
         activityCard.addView(runList);
 
-        TextView privacy = text("Your token is used only for GitHub API requests from this app. It is not stored on disk or sent to another server.", 11, MUTED, false);
+        TextView privacy = text("Your token is sent to GitHub over HTTPS. Its saved copy is encrypted with Android Keystore and stays on this device.", 11, MUTED, false);
         privacy.setPadding(dp(2), dp(4), dp(2), dp(8));
         content.addView(privacy);
-        TextView footer = text("READ-ONLY MONITOR  |  LATEST 10 RUNS", 9, MUTED, true);
+        TextView footer = text("LATEST 10 RUNS PER SELECTED REPOSITORY", 9, MUTED, true);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, dp(8), 0, dp(10));
         content.addView(footer);
@@ -285,6 +327,7 @@ public class MainActivity extends Activity {
         try { saveToken(candidate); tokenInMemory = candidate; tokenField.setText(""); }
         catch (Exception e) { setMessage("Could not securely save token: " + shortError(e), RED); return; }
         setBusy(true, "Finding repositories you can access...");
+        startProgress(10, "Discovering repositories");
         worker.execute(() -> {
             try {
                 List<String> found = fetchRepositories();
@@ -358,13 +401,15 @@ public class MainActivity extends Activity {
         box.addView(listScroll, new LinearLayout.LayoutParams(-1, dp(Math.min(names.size(), 8) * 47)));
         all.setOnClickListener(v -> { java.util.Arrays.fill(checked, true); for (int i=0;i<list.getChildCount();i++) if (list.getChildAt(i) instanceof android.widget.CheckBox) ((android.widget.CheckBox)list.getChildAt(i)).setChecked(true); });
         none.setOnClickListener(v -> { java.util.Arrays.fill(checked, false); for (int i=0;i<list.getChildCount();i++) if (list.getChildAt(i) instanceof android.widget.CheckBox) ((android.widget.CheckBox)list.getChildAt(i)).setChecked(false); });
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Select repositories � " + names.size())
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Select repositories  |  " + names.size())
                 .setView(box).setNegativeButton("Cancel", (d, w) -> {}).setPositiveButton("Load selected", null).create();
         dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
             List<String> selected = new ArrayList<>();
             for (int i = 0; i < names.size(); i++) if (checked[i]) selected.add(names.get(i));
             if (selected.isEmpty()) { setMessage("Select at least one repository to load.", AMBER); return; }
-            repositoriesField.setText(join(selected)); dialog.dismiss(); startRunLoad(selected);
+            repositoriesField.setText(join(selected));
+            getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit().putString("selected_repos", join(selected)).apply();
+            dialog.dismiss(); startRunLoad(selected);
         }));
         dialog.show();
         dialog.getWindow().setBackgroundDrawable(shape(PANEL, LINE, 20));
@@ -372,6 +417,7 @@ public class MainActivity extends Activity {
 
     private void startRunLoad(List<String> names) {
         setBusy(true, "Loading recent workflow runs...");
+        startProgress(names.size(), "Preparing repository list");
         worker.execute(() -> {
             List<JSONObject> collected = new ArrayList<>();
             List<String> errors = new ArrayList<>();
@@ -380,7 +426,7 @@ public class MainActivity extends Activity {
             for (int index = 0; index < total; index++) {
                 String name = names.get(index);
                 final int completed = index + 1;
-                runOnUiThread(() -> setMessage("Loading repos " + completed + "/" + total + " (" + (completed * 100 / total) + "%) � " + name, BLUE));
+                updateProgress(completed, total, "Checking " + name);
                 if (!name.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) {
                     errors.add(name + ": invalid owner/repository");
                     continue;
@@ -403,8 +449,10 @@ public class MainActivity extends Activity {
                     if (e instanceof UnknownHostException || (e.getCause() instanceof UnknownHostException)) break;
                 }
             }
-            Collections.sort(collected, (a, b) -> b.optString("created_at").compareTo(a.optString("created_at")));
-            if (collected.size() > 10) collected = new ArrayList<>(collected.subList(0, 10));
+            Collections.sort(collected, (a, b) -> {
+                int repoOrder = a.optString("radarRepo").compareToIgnoreCase(b.optString("radarRepo"));
+                return repoOrder != 0 ? repoOrder : b.optString("created_at").compareTo(a.optString("created_at"));
+            });
             final List<JSONObject> latestRuns = collected;
             final int loadedRepos = succeeded;
             runOnUiThread(() -> {
@@ -412,9 +460,11 @@ public class MainActivity extends Activity {
                     runs.clear(); runs.addAll(latestRuns); saveRunCache();
                     updatedView.setText("Updated " + DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.now()) + "  |  " + loadedRepos + " repos");
                 } else if (!runs.isEmpty()) {
-                    updatedView.setText("Offline � showing saved results");
+                    updatedView.setText("Offline  |  showing saved results");
                 }
-                String result = errors.isEmpty() ? "Loaded latest " + runs.size() + " runs across " + loadedRepos + " repos." : (loadedRepos == 0 ? "GitHub unavailable. " + (runs.isEmpty() ? "Check internet and retry." : "Showing last successful results.") : "Loaded " + loadedRepos + "/" + names.size() + " repos. " + errors.get(0));
+                String result = errors.isEmpty() ? "Loaded " + runs.size() + " runs - up to 10 for each of " + loadedRepos + " repos." : (loadedRepos == 0 ? "GitHub unavailable. " + (runs.isEmpty() ? "Check internet and retry." : "Showing last successful results.") : "Loaded " + loadedRepos + "/" + names.size() + " repos. " + errors.get(0));
+                long elapsed = Math.max(0, (System.currentTimeMillis() - progressStartedAt) / 1000);
+                result += " Finished in " + (elapsed / 60) + "m " + String.format(Locale.getDefault(), "%02d", elapsed % 60) + "s.";
                 setBusy(false, result, errors.isEmpty() ? GREEN : AMBER);
                 renderRuns();
             });
@@ -425,7 +475,7 @@ public class MainActivity extends Activity {
         List<String> found = new ArrayList<>();
         for (int page = 1; page <= 10; page++) {
             final int currentPage = page;
-            runOnUiThread(() -> setMessage("Finding repositories � page " + currentPage + "/10", BLUE));
+            updateProgress(currentPage, 10, "Discovering repository page " + currentPage);
             JSONArray items = requestArray("/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=" + page);
             for (int i = 0; i < items.length(); i++) {
                 JSONObject repo = items.optJSONObject(i);
@@ -433,6 +483,7 @@ public class MainActivity extends Activity {
             }
             if (items.length() < 100) break;
         }
+        updateProgress(10, 10, "Repository discovery complete");
         return found;
     }
 
@@ -507,8 +558,18 @@ public class MainActivity extends Activity {
             runList.addView(empty);
             return;
         }
-        for (int i = 0; i < Math.min(visible.size(), 10); i++) {
+        String lastRepo = "";
+        for (int i = 0; i < visible.size(); i++) {
             JSONObject run = visible.get(i);
+            String repo = run.optString("radarRepo", "Repository");
+            if (!repo.equals(lastRepo)) {
+                int repoCount = 0;
+                for (JSONObject candidate : visible) if (repo.equals(candidate.optString("radarRepo", ""))) repoCount++;
+                TextView repoHeader = text(repo + "  |  " + repoCount + " recent runs", 12, MINT, true);
+                repoHeader.setPadding(dp(3), dp(12), dp(3), dp(7));
+                runList.addView(repoHeader);
+                lastRepo = repo;
+            }
             runList.addView(runCard(run), margin(0, 0, 0, 8));
         }
     }
@@ -539,7 +600,10 @@ public class MainActivity extends Activity {
         card.addView(text(detail, 10, MUTED, false), margin(0, 2, 0, 0));
         String timing = duration(run) + "  |  " + formatDate(run.optString("created_at", ""));
         card.addView(text(timing, 10, MUTED, false), margin(0, 5, 0, 0));
-        Button artifacts = button("Check artifacts  ", false);
+        Button artifacts = button("Artifacts", false);
+        artifacts.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0);
+        artifacts.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(MINT));
+        artifacts.setCompoundDrawablePadding(dp(5));
         LinearLayout.LayoutParams artifactParams = new LinearLayout.LayoutParams(-2, dp(38));
         artifactParams.topMargin = dp(10);
         card.addView(artifacts, artifactParams);
@@ -570,20 +634,20 @@ public class MainActivity extends Activity {
                     if (artifact != null && !artifact.optBoolean("expired", false)) available.add(artifact);
                 }
                 runOnUiThread(() -> {
-                    button.setEnabled(true); button.setText("Check artifacts  ");
+                    button.setEnabled(true); button.setText("Artifacts");
                     if (available.isEmpty()) { setMessage("This run has no available artifacts.", MUTED); return; }
                     String[] labels = new String[available.size()];
                     for (int i=0;i<available.size();i++) {
                         JSONObject item = available.get(i);
                         long bytes = item.optLong("size_in_bytes", 0);
-                        labels[i] = item.optString("name", "Artifact") + "  �  " + (bytes < 1024*1024 ? Math.max(1, bytes/1024) + " KB" : String.format(Locale.getDefault(), "%.1f MB", bytes/1024.0/1024.0));
+                        labels[i] = item.optString("name", "Artifact") + "   |   " + (bytes < 1024*1024 ? Math.max(1, bytes/1024) + " KB" : String.format(Locale.getDefault(), "%.1f MB", bytes/1024.0/1024.0));
                     }
-                    new AlertDialog.Builder(this).setTitle("Run artifacts � " + available.size())
+                    new AlertDialog.Builder(this).setTitle("Run artifacts  |  " + available.size())
                             .setItems(labels, (dialog, which) -> downloadArtifact(repo, id, available.get(which)))
                             .setNegativeButton("Close", null).show();
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> { button.setEnabled(true); button.setText("Check artifacts  "); setMessage("Artifact check failed: " + shortError(e), RED); });
+                runOnUiThread(() -> { button.setEnabled(true); button.setText("Artifacts"); setMessage("Artifact check failed: " + shortError(e), RED); });
             }
         });
     }
@@ -751,13 +815,48 @@ public class MainActivity extends Activity {
             JSONArray array = new JSONArray(prefs.getString("runs", "[]"));
             for (int i = 0; i < array.length(); i++) { JSONObject run = array.optJSONObject(i); if (run != null) runs.add(run); }
             String updated = prefs.getString("updated", "");
-            if (!updated.isEmpty() && updatedView != null) updatedView.setText("Saved � " + updated);
+            if (!updated.isEmpty() && updatedView != null) updatedView.setText("Saved  |  " + updated);
         } catch (Exception ignored) { runs.clear(); }
     }
 
     private void setBusy(boolean busy, String message) { setBusy(busy, message, MUTED); }
 
+    private void startProgress(int total, String label) {
+        progressTotal = Math.max(1, total);
+        progressDone = 0;
+        progressLabel = label;
+        progressStartedAt = System.currentTimeMillis();
+        progressBar.setProgress(0);
+        progressBar.setVisibility(View.VISIBLE);
+        progressHandler.removeCallbacks(progressTicker);
+        progressHandler.post(progressTicker);
+    }
+
+    private void updateProgress(int done, int total, String label) {
+        runOnUiThread(() -> {
+            if (progressBar == null || progressBar.getVisibility() != View.VISIBLE) return;
+            progressTotal = Math.max(1, total);
+            progressDone = Math.min(done, progressTotal);
+            progressLabel = label;
+            progressBar.setProgress(progressDone * 100 / progressTotal);
+            updateProgressText();
+        });
+    }
+
+    private void updateProgressText() {
+        long seconds = Math.max(0, (System.currentTimeMillis() - progressStartedAt) / 1000);
+        setMessage(progressLabel + "  |  " + progressDone + " of " + progressTotal + "  |  "
+                + (progressDone * 100 / Math.max(1, progressTotal)) + "%  |  "
+                + (seconds / 60) + "m " + String.format(Locale.getDefault(), "%02d", seconds % 60) + "s", BLUE);
+    }
+
+    private void stopProgress() {
+        progressHandler.removeCallbacks(progressTicker);
+        if (progressBar != null) progressBar.setVisibility(View.GONE);
+    }
+
     private void setBusy(boolean busy, String message, int color) {
+        if (!busy) stopProgress();
         findButton.setEnabled(!busy);
         loadButton.setEnabled(!busy);
         refreshButton.setEnabled(!busy);
