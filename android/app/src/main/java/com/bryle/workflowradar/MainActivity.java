@@ -608,9 +608,12 @@ public class MainActivity extends Activity {
     }
 
     private List<String> currentGroupRepos() {
-        if (selectedGroup.isEmpty()) return availableRepos();
-        List<String> repos = repoGroups.get(selectedGroup);
-        return repos == null ? new ArrayList<>() : new ArrayList<>(repos);
+        List<String> available = availableRepos();
+        if (selectedGroup.isEmpty()) return available;
+        List<String> members = repoGroups.get(selectedGroup);
+        List<String> repos = new ArrayList<>();
+        if (members != null) for (String repo : members) if (available.contains(repo)) repos.add(repo);
+        return repos;
     }
 
     private void refreshGroupSwitch() {
@@ -806,7 +809,7 @@ public class MainActivity extends Activity {
         if (runList == null) return;
         int active = 0, failed = 0, passed = 0;
         int repoRunCount = 0;
-        Set<String> groupRepos = selectedGroup.isEmpty() ? null : new HashSet<>(repoGroups.get(selectedGroup));
+        Set<String> groupRepos = selectedGroup.isEmpty() ? null : new HashSet<>(currentGroupRepos());
         List<JSONObject> visible = new ArrayList<>();
         for (JSONObject run : runs) {
             String repo = run.optString("radarRepo", "");
