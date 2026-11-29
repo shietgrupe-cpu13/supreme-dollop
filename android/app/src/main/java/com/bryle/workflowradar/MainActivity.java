@@ -38,6 +38,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.UnknownHostException;
+import java.net.SocketTimeoutException;
+import java.net.ConnectException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.security.KeyStore;
@@ -67,17 +69,17 @@ import java.util.concurrent.Executors;
 import org.json.JSONException;
 
 public class MainActivity extends Activity {
-    private static final int BG = Color.rgb(14, 22, 22);
-    private static final int PANEL = Color.rgb(24, 35, 34);
-    private static final int PANEL_ALT = Color.rgb(18, 28, 28);
-    private static final int LINE = Color.rgb(48, 65, 62);
-    private static final int TEXT = Color.rgb(231, 239, 235);
-    private static final int MUTED = Color.rgb(163, 181, 174);
-    private static final int MINT = Color.rgb(166, 220, 201);
-    private static final int GREEN = Color.rgb(164, 211, 181);
-    private static final int RED = Color.rgb(225, 164, 164);
-    private static final int BLUE = Color.rgb(166, 197, 214);
-    private static final int AMBER = Color.rgb(220, 198, 151);
+    private static final int BG = Color.rgb(10, 17, 23);
+    private static final int PANEL = Color.rgb(17, 28, 37);
+    private static final int PANEL_ALT = Color.rgb(12, 21, 29);
+    private static final int LINE = Color.rgb(38, 57, 70);
+    private static final int TEXT = Color.rgb(231, 242, 240);
+    private static final int MUTED = Color.rgb(146, 165, 173);
+    private static final int MINT = Color.rgb(112, 229, 204);
+    private static final int GREEN = Color.rgb(143, 218, 177);
+    private static final int RED = Color.rgb(238, 139, 154);
+    private static final int BLUE = Color.rgb(137, 190, 224);
+    private static final int AMBER = Color.rgb(237, 190, 119);
     private static final String KEY_ALIAS = "workflow_radar_pat_key";
     private static final String PREFS = "workflow_radar_secure";
     private static final String RUN_CACHE_PREFS = "workflow_radar_cache";
@@ -501,10 +503,11 @@ public class MainActivity extends Activity {
             for (int index = 0; index < total; index++) {
                 String name = names.get(index);
                 final int completed = index + 1;
-                updateProgress(completed, total, "Checking " + name);
+                updateProgress(index, total, "Checking " + name);
                 if (!name.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) {
                     errors.add(name + ": invalid owner/repository");
                     recordLog("Skipped invalid repository entry.");
+                    updateProgress(completed, total, "Checked " + name);
                     continue;
                 }
                 try {
@@ -514,19 +517,24 @@ public class MainActivity extends Activity {
                     succeeded++;
                     successfulRepos.add(name);
                     recordLog("Loaded " + (items == null ? 0 : items.length()) + " recent runs for " + name + ".");
-                    if (items == null) continue;
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject run = items.optJSONObject(i);
-                        if (run != null) {
-                            run.put("radarRepo", name);
-                            collected.add(run);
+                    if (items != null) {
+                        for (int i = 0; i < items.length(); i++) {
+                            JSONObject run = items.optJSONObject(i);
+                            if (run != null) {
+                                run.put("radarRepo", name);
+                                collected.add(run);
+                            }
                         }
                     }
                 } catch (Exception e) {
                     errors.add(name + ": " + shortError(e));
                     recordException("Run request failed for " + name, e);
-                    if (e instanceof UnknownHostException || (e.getCause() instanceof UnknownHostException)) break;
+                    if (e instanceof UnknownHostException || (e.getCause() instanceof UnknownHostException)) {
+                        updateProgress(completed, total, "Network unavailable");
+                        break;
+                    }
                 }
+                updateProgress(completed, total, "Checked " + name);
             }
             Collections.sort(collected, (a, b) -> {
                 int repoOrder = a.optString("radarRepo").compareToIgnoreCase(b.optString("radarRepo"));
@@ -548,9 +556,18 @@ public class MainActivity extends Activity {
                 } else if (!runs.isEmpty()) {
                     updatedView.setText("Offline  |  showing saved results");
                 }
-                String result = errors.isEmpty() ? "Loaded " + runs.size() + " runs - up to 10 for each of " + loadedRepos + " repos." : (loadedRepos == 0 ? "GitHub unavailable. " + (runs.isEmpty() ? "Check internet and retry." : "Showing last successful results.") : "Loaded " + loadedRepos + "/" + names.size() + " repos. " + errors.get(0));
+                String result;
+                if (errors.isEmpty()) {
+                    result = "Loaded " + runs.size() + " runs — latest 10 per repository.";
+                } else {
+                    String firstFailedRepo = errors.get(0).split(": ", 2)[0];
+                    String more = errors.size() > 1 ? " (+" + (errors.size() - 1) + " more)" : "";
+                    result = loadedRepos == 0
+                            ? "Could not refresh " + firstFailedRepo + more + ". Saved runs are kept; tap Refresh to retry."
+                            : "Updated " + loadedRepos + "/" + names.size() + " repos. Failed: " + firstFailedRepo + more + ". Tap Refresh to retry.";
+                }
                 long elapsed = Math.max(0, (System.currentTimeMillis() - progressStartedAt) / 1000);
-                result += " Finished in " + (elapsed / 60) + "m " + String.format(Locale.getDefault(), "%02d", elapsed % 60) + "s.";
+                result += "  " + (elapsed / 60) + "m " + String.format(Locale.getDefault(), "%02d", elapsed % 60) + "s.";
                 recordLog("Workflow refresh finished: " + loadedRepos + "/" + names.size() + " repositories; " + runs.size() + " cached runs.");
                 setBusy(false, result, errors.isEmpty() ? GREEN : AMBER);
                 renderRuns();
@@ -586,24 +603,42 @@ public class MainActivity extends Activity {
     private JSONObject request(String path) throws Exception { return requestObject(path); }
 
     private String requestBody(String path) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL("https://api.github.com" + path).openConnection();
-        connection.setRequestMethod("GET");
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(20000);
-        connection.setRequestProperty("Accept", "application/vnd.github+json");
-        connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
-        connection.setRequestProperty("User-Agent", "Workflow-Radar-Android");
-        if (!tokenInMemory.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + tokenInMemory);
-        int code = connection.getResponseCode();
-        InputStream stream = code >= 200 && code < 400 ? connection.getInputStream() : connection.getErrorStream();
-        String body = readAll(stream);
-        connection.disconnect();
-        if (code < 200 || code >= 300) {
-            String detail = body;
-            try { detail = new JSONObject(body).optString("message", body); } catch (Exception ignored) { }
-            throw new Exception("GitHub " + code + ": " + detail);
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL("https://api.github.com" + path).openConnection();
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(25000);
+                connection.setRequestProperty("Accept", "application/vnd.github+json");
+                connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+                connection.setRequestProperty("User-Agent", "Workflow-Radar-Android");
+                if (!tokenInMemory.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + tokenInMemory);
+                int code = connection.getResponseCode();
+                InputStream stream = code >= 200 && code < 400 ? connection.getInputStream() : connection.getErrorStream();
+                String body = readAll(stream);
+                if (code < 200 || code >= 300) {
+                    String detail = body;
+                    try { detail = new JSONObject(body).optString("message", body); } catch (Exception ignored) { }
+                    if (attempt == 1 && (code == 500 || code == 502 || code == 503 || code == 504)) {
+                        recordLog("GitHub returned HTTP " + code + "; retrying the request once.");
+                        updateProgress(progressDone, progressTotal, "GitHub is slow — retrying once");
+                        Thread.sleep(700);
+                        continue;
+                    }
+                    throw new Exception("GitHub " + code + ": " + detail);
+                }
+                return body;
+            } catch (SocketTimeoutException | ConnectException e) {
+                if (attempt == 2) throw e;
+                recordLog("Temporary GitHub network timeout; retrying request once.");
+                updateProgress(progressDone, progressTotal, "Network slow — retrying once");
+                Thread.sleep(700);
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
         }
-        return body;
+        throw new Exception("GitHub request failed after retry.");
     }
 
     private String readAll(InputStream input) throws Exception {
@@ -1266,8 +1301,8 @@ public class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
-        view.setPadding(dp(17), dp(17), dp(17), dp(17));
-        view.setBackground(shape(PANEL, LINE, 20));
+        view.setPadding(dp(17), dp(18), dp(17), dp(18));
+        view.setBackground(shape(PANEL, LINE, 22));
         return view;
     }
 
