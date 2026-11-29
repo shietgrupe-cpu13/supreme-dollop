@@ -13,14 +13,14 @@
 </head>
 <body>
 <main>
-  <header class="top"><div class="brand">? WORKFLOW RADAR</div><div class="badge">READ ONLY � YOUR GITHUB</div></header>
+  <header class="top"><div class="brand">WORKFLOW RADAR</div><div class="badge">READ ONLY | YOUR GITHUB</div></header>
   <h1>Your CI, <span class="accent">at a glance.</span></h1>
   <p class="lede">See recent GitHub Actions runs across your repositories, including private ones. Connect with a read-only token or watch public repositories without signing in.</p>
   <div class="layout">
     <section class="card" aria-labelledby="connect-title">
       <h2 id="connect-title">Connect GitHub</h2><p class="hint">A fine-grained token is optional for public repositories and required for private ones.</p>
       <label class="label" for="token">Personal access token</label>
-      <div class="tokenrow"><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_." aria-describedby="token-hint"><button class="secondary" id="toggle-token" type="button" aria-label="Show token">Show</button></div>
+      <div class="tokenrow"><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_..." aria-describedby="token-hint"><button class="secondary" id="toggle-token" type="button" aria-label="Show token">Show</button></div>
       <div class="hint" id="token-hint" style="margin-top:6px">Use fine-grained access with Actions: Read-only and Metadata: Read-only. Token stays in memory and clears when the page closes.</div>
       <div class="buttons"><button class="primary" id="discover" type="button">Find my repositories</button><button class="secondary" id="clear-token" type="button">Clear token</button></div>
       <label class="label" for="repos">Repositories</label><p class="hint">One owner/name per line. You can edit this list or use Find my repositories.</p>
@@ -29,13 +29,13 @@
       <div class="note"><b>Token safety:</b> requests go from this browser directly to api.github.com over HTTPS. The token is never saved to local storage or included in this app's source. Use a token limited to repositories you want to monitor.</div>
     </section>
     <section class="card" aria-labelledby="activity-title">
-      <div style="display:flex;justify-content:space-between;align-items:start;gap:10px"><div><h2 id="activity-title">Workflow activity</h2><p class="hint" id="updated">Connect or add repositories to load recent runs.</p></div><button class="secondary" id="refresh" type="button">? Refresh</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:start;gap:10px"><div><h2 id="activity-title">Workflow activity</h2><p class="hint" id="updated">Connect or add repositories to load recent runs.</p></div><button class="secondary" id="refresh" type="button">Refresh</button></div>
       <div class="summary"><div class="stat"><strong id="all">-</strong><span>Runs shown</span></div><div class="stat"><strong id="active">-</strong><span>Active</span></div><div class="stat"><strong id="failed">-</strong><span>Failed</span></div><div class="stat"><strong id="passed">-</strong><span>Successful</span></div></div>
       <div class="toolbar"><span class="statusline" id="message" role="status" aria-live="polite">Ready</span><select id="filter" aria-label="Filter by status"><option value="all">All statuses</option><option value="active">Active</option><option value="failure">Failed</option><option value="success">Successful</option></select></div>
       <div class="runlist" id="runs"><div class="empty"><div><strong>No workflow runs loaded</strong>Connect GitHub or enter public repositories, then load runs.</div></div></div>
     </section>
   </div>
-  <p class="foot">Read-only monitoring � Latest 100 runs per repository � Refresh is manual � Private run access depends on token permissions.</p>
+  <p class="foot">Read-only monitoring | Latest 100 runs per repository | Refresh is manual | Private run access depends on token permissions.</p>
 </main>
 <script>
 (() => {
@@ -56,20 +56,20 @@
   async function api(url){const response=await fetch(url,{headers:headers()});if(!response.ok){let message=`GitHub returned ${response.status}`;try{const body=await response.json();if(body.message)message=body.message}catch{};throw new Error(message)}return response.json()}
   async function discoverRepositories(){
     token=tokenBox.value.trim(); if(!token){setMessage('Enter a token to discover private repositories. Public repos can be entered below.');return}
-    setMessage('Finding accessible repositories.');$('discover').disabled=true;
+    setMessage('Finding accessible repositories...');$('discover').disabled=true;
     try{let all=[],page=1;while(page<=10){const pageData=await api(`https://api.github.com/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=${page}`);all.push(...pageData);if(pageData.length<100)break;page++}
       const actions=all.filter(r=>!r.archived&&r.permissions?.pull!==false).map(r=>r.full_name);repoBox.value=actions.join('\n');localStorage.setItem('radarRepos',repoBox.value);setMessage(`Found ${actions.length} accessible repositories`)
     }catch(error){setMessage(`Could not list repositories: ${error.message}`)}finally{$('discover').disabled=false}
   }
   async function loadRuns(){
     token=tokenBox.value.trim();const list=names();if(!list.length){setMessage('Enter at least one owner/repository');return}
-    setMessage(`Loading runs from ${list.length} repositories.`);$('load').disabled=true;$('refresh').disabled=true;
+    setMessage(`Loading runs from ${list.length} repositories...`);$('load').disabled=true;$('refresh').disabled=true;
     const combined=[],errors=[];
     await Promise.all(list.map(async name=>{if(!/^[\w.-]+\/[\w.-]+$/.test(name)){errors.push(`${name}: invalid owner/name`);return}
       try{const result=await api(`https://api.github.com/repos/${encodeURIComponent(name.split('/')[0])}/${encodeURIComponent(name.split('/')[1])}/actions/runs?per_page=100`);combined.push(...(result.workflow_runs||[]).map(run=>({...run,radarRepo:name})))
       }catch(error){errors.push(`${name}: ${error.message}`)}}));
-    runs=combined.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));$('updated').textContent=`Updated ${new Date().toLocaleString()} � ${list.length} repositories`;
-    setMessage(errors.length?errors.join(' � '):`Loaded ${runs.length} runs`);$('load').disabled=false;$('refresh').disabled=false;render();
+    runs=combined.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));$('updated').textContent=`Updated ${new Date().toLocaleString()} | ${list.length} repositories`;
+    setMessage(errors.length?errors.join(' | '):`Loaded ${runs.length} runs`);$('load').disabled=false;$('refresh').disabled=false;render();
   }
   function state(run){if(['in_progress','queued','waiting','requested','pending'].includes(run.status))return run.status==='in_progress'?'running':'queued';const c=run.conclusion||run.status||'unknown';if(c==='success')return 'success';if(['failure','timed_out','action_required'].includes(c))return 'failure';if(['cancelled','skipped','neutral'].includes(c))return 'neutral';return 'neutral'}
   function escapeHtml(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -79,7 +79,7 @@
     $('all').textContent=runs.length;$('active').textContent=count.running;$('failed').textContent=count.failure;$('passed').textContent=count.success;
     const filter=$('filter').value, shown=runs.filter(r=>filter==='all'||(filter==='active'?['running','queued'].includes(state(r)):state(r)===filter));
     if(!shown.length){$('runs').innerHTML=`<div class="empty"><div><strong>${runs.length?'No runs match this filter':'No workflow runs loaded'}</strong>${runs.length?'Choose another status filter.':'Connect GitHub or add public repositories, then load runs.'}</div></div>`;return}
-    $('runs').innerHTML=shown.slice(0,100).map(r=>{const s=state(r),label=s==='running'?'Running':s==='queued'?'Queued':s==='success'?'Success':s==='failure'?'Failed':(r.conclusion||r.status||'Unknown').replaceAll('_',' ');const href=r.html_url||'#';return `<article class="run"><div><div class="run-title"><a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.name||r.display_title||'Workflow run')}</a></div><div class="run-sub">${escapeHtml(r.radarRepo)} � ${escapeHtml(r.head_branch||'branch?')} � #${escapeHtml(r.run_number||r.id||'-')} � ${escapeHtml(r.event||'')}</div></div><div class="run-right"><div class="state ${s}"><i class="dot"></i>${escapeHtml(label)}</div><div class="dur">${duration(r)} � ${new Date(r.created_at).toLocaleString()}</div></div></article>`}).join('');
+    $('runs').innerHTML=shown.slice(0,100).map(r=>{const s=state(r),label=s==='running'?'Running':s==='queued'?'Queued':s==='success'?'Success':s==='failure'?'Failed':(r.conclusion||r.status||'Unknown').replaceAll('_',' ');const href=r.html_url||'#';return `<article class="run"><div><div class="run-title"><a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.name||r.display_title||'Workflow run')}</a></div><div class="run-sub">${escapeHtml(r.radarRepo)} | ${escapeHtml(r.head_branch||'branch?')} | #${escapeHtml(r.run_number||r.id||'-')} | ${escapeHtml(r.event||'')}</div></div><div class="run-right"><div class="state ${s}"><i class="dot"></i>${escapeHtml(label)}</div><div class="dur">${duration(r)} | ${new Date(r.created_at).toLocaleString()}</div></div></article>`}).join('');
   }
 })();
 </script>
