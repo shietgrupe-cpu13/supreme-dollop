@@ -24,6 +24,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -56,6 +57,8 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -84,6 +87,9 @@ public class MainActivity extends Activity {
     private String tokenInMemory = "";
     private String currentFilter = "all";
     private String selectedRepo = "";
+    private String selectedGroup = "";
+    private String runSort = "newest";
+    private final Map<String, List<String>> repoGroups = new LinkedHashMap<>();
     private EditText tokenField;
     private EditText repositoriesField;
     private TextView messageView;
@@ -96,9 +102,11 @@ public class MainActivity extends Activity {
     private Button findButton;
     private Button loadButton;
     private Button refreshButton;
+    private Button sortButton;
     private ProgressBar progressBar;
     private HorizontalScrollView repoSwitchScroll;
     private LinearLayout repoSwitchRow;
+    private LinearLayout groupSwitchRow;
     private final Handler progressHandler = new Handler(Looper.getMainLooper());
     private long progressStartedAt;
     private int progressDone;
@@ -123,6 +131,10 @@ public class MainActivity extends Activity {
         if (!tokenInMemory.isEmpty()) setMessage("Encrypted token loaded. Add repos or discover them.", GREEN);
         repositoriesField.setText(getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("selected_repos", ""));
         restoreRunCache();
+        restoreGroups();
+        runSort = getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("run_sort", "newest");
+        sortButton.setText(runSort.equals("newest") ? "Newest" : "Oldest");
+        refreshGroupSwitch();
         refreshRepoSwitch();
         if (runs.isEmpty()) showEmptyState("Connect GitHub or add repositories below to see recent runs.");
         else {
@@ -244,6 +256,21 @@ public class MainActivity extends Activity {
         updatedView = text("Waiting for repositories", 11, MUTED, false);
         titleStack.addView(updatedView, margin(0, 4, 0, 0));
         titleRow.addView(titleStack, new LinearLayout.LayoutParams(0, -2, 1));
+        sortButton = button("Newest", false);
+        titleRow.addView(sortButton, new LinearLayout.LayoutParams(dp(84), dp(40)));
+        sortButton.setOnClickListener(v -> {
+            PopupMenu menu = new PopupMenu(this, sortButton);
+            menu.getMenu().add("Newest first");
+            menu.getMenu().add("Oldest first");
+            menu.setOnMenuItemClickListener(item -> {
+                runSort = item.getTitle().toString().startsWith("Oldest") ? "oldest" : "newest";
+                getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit().putString("run_sort", runSort).apply();
+                sortButton.setText(runSort.equals("newest") ? "Newest" : "Oldest");
+                renderRuns();
+                return true;
+            });
+            menu.show();
+        });
         refreshButton = button("Refresh", false);
         refreshButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_refresh, 0, 0, 0);
         refreshButton.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(MINT));
@@ -251,6 +278,23 @@ public class MainActivity extends Activity {
         titleRow.addView(refreshButton, new LinearLayout.LayoutParams(dp(104), dp(40)));
         refreshButton.setOnClickListener(v -> refreshCurrentView());
         activityCard.addView(titleRow);
+
+        LinearLayout groupHeading = new LinearLayout(this);
+        groupHeading.setGravity(Gravity.CENTER_VERTICAL);
+        TextView groupLabel = text("GROUPS", 10, MUTED, true);
+        groupLabel.setLetterSpacing(0.08f);
+        groupHeading.addView(groupLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView manageGroups = text("Manage", 11, MINT, true);
+        manageGroups.setPadding(dp(8), dp(4), dp(2), dp(4));
+        manageGroups.setOnClickListener(v -> showGroupManager());
+        groupHeading.addView(manageGroups);
+        activityCard.addView(groupHeading, margin(0, 14, 0, 5));
+        HorizontalScrollView groupScroll = new HorizontalScrollView(this);
+        groupScroll.setHorizontalScrollBarEnabled(false);
+        groupSwitchRow = new LinearLayout(this);
+        groupSwitchRow.setOrientation(LinearLayout.HORIZONTAL);
+        groupScroll.addView(groupSwitchRow);
+        activityCard.addView(groupScroll, margin(0, 0, 0, 8));
 
         TextView repoLabel = text("REPOSITORY", 10, MUTED, true);
         repoLabel.setLetterSpacing(0.08f);
@@ -341,6 +385,7 @@ public class MainActivity extends Activity {
                 List<String> found = fetchRepositories();
                 runOnUiThread(() -> {
                     repositoriesField.setText(join(found));
+                    refreshGroupSwitch();
                     refreshRepoSwitch();
                     if (found.isEmpty()) {
                         setBusy(false, "No repositories found for this token.", AMBER);
@@ -418,6 +463,7 @@ public class MainActivity extends Activity {
             if (selected.isEmpty()) { setMessage("Select at least one repository to load.", AMBER); return; }
             repositoriesField.setText(join(selected));
             getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit().putString("selected_repos", join(selected)).apply();
+            refreshGroupSwitch();
             if (!selected.contains(selectedRepo)) selectedRepo = "";
             refreshRepoSwitch();
             dialog.dismiss(); startRunLoad(selected);
@@ -496,7 +542,7 @@ public class MainActivity extends Activity {
         for (int page = 1; page <= 10; page++) {
             final int currentPage = page;
             updateProgress(currentPage, 10, "Discovering repository page " + currentPage);
-            JSONArray items = requestArray("/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=" + page);
+            JSONArray items = requestArray("/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=pushed&direction=desc&per_page=100&page=" + page);
             for (int i = 0; i < items.length(); i++) {
                 JSONObject repo = items.optJSONObject(i);
                 if (repo != null && !repo.optBoolean("archived", false)) found.add(repo.optString("full_name"));
@@ -549,56 +595,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void renderRuns() {
-        if (runList == null) return;
-        int active = 0, failed = 0, passed = 0;
-        int repoRunCount = 0;
-        List<JSONObject> visible = new ArrayList<>();
-        for (JSONObject run : runs) {
-            if (!selectedRepo.isEmpty() && !selectedRepo.equals(run.optString("radarRepo", ""))) continue;
-            repoRunCount++;
-            String state = status(run);
-            if (state.equals("running") || state.equals("queued")) active++;
-            if (state.equals("failure")) failed++;
-            if (state.equals("success")) passed++;
-            boolean include = currentFilter.equals("all")
-                    || currentFilter.equals("active") && (state.equals("running") || state.equals("queued"))
-                    || currentFilter.equals("failure") && state.equals("failure")
-                    || currentFilter.equals("success") && state.equals("success");
-            if (include) visible.add(run);
-        }
-        totalValue.setText(String.valueOf(repoRunCount));
-        activeValue.setText(String.valueOf(active));
-        failedValue.setText(String.valueOf(failed));
-        passedValue.setText(String.valueOf(passed));
-        runList.removeAllViews();
-        if (visible.isEmpty()) {
-            String message = repoRunCount == 0 ? (runs.isEmpty() ? "No runs yet. Connect GitHub to get started." : "No recent runs for this repository.") : "No runs match this filter.";
-            TextView empty = text(message, 13, MUTED, false);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(dp(18), dp(24), dp(18), dp(24));
-            empty.setBackground(shape(PANEL_ALT, LINE, 16));
-            runList.addView(empty);
-            return;
-        }
-        String lastRepo = "";
-        for (int i = 0; i < visible.size(); i++) {
-            JSONObject run = visible.get(i);
-            String repo = run.optString("radarRepo", "Repository");
-            if (selectedRepo.isEmpty() && !repo.equals(lastRepo)) {
-                int repoCount = 0;
-                for (JSONObject candidate : visible) if (repo.equals(candidate.optString("radarRepo", ""))) repoCount++;
-                TextView repoHeader = text(repo + "  |  " + repoCount + " recent runs", 12, MINT, true);
-                repoHeader.setPadding(dp(3), dp(12), dp(3), dp(7));
-                runList.addView(repoHeader);
-                lastRepo = repo;
-            }
-            runList.addView(runCard(run), margin(0, 0, 0, 8));
-        }
-    }
-
-    private void refreshRepoSwitch() {
-        if (repoSwitchRow == null) return;
+    private List<String> availableRepos() {
         List<String> repos = parseNames(repositoriesField.getText().toString());
         if (repos.isEmpty()) {
             Set<String> seen = new HashSet<>();
@@ -607,6 +604,49 @@ public class MainActivity extends Activity {
                 if (!name.isEmpty() && seen.add(name)) repos.add(name);
             }
         }
+        return repos;
+    }
+
+    private List<String> currentGroupRepos() {
+        if (selectedGroup.isEmpty()) return availableRepos();
+        List<String> repos = repoGroups.get(selectedGroup);
+        return repos == null ? new ArrayList<>() : new ArrayList<>(repos);
+    }
+
+    private void refreshGroupSwitch() {
+        if (groupSwitchRow == null) return;
+        groupSwitchRow.removeAllViews();
+        List<String> groups = new ArrayList<>();
+        groups.add("");
+        groups.addAll(repoGroups.keySet());
+        for (String group : groups) {
+            boolean selected = group.equals(selectedGroup);
+            String label = group.isEmpty() ? "All repos" : group;
+            int count = group.isEmpty() ? availableRepos().size() : repoGroups.get(group).size();
+            TextView chip = text(label + "  " + count, 12, selected ? BG : MUTED, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setMaxWidth(dp(190));
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setPadding(dp(14), dp(9), dp(14), dp(9));
+            chip.setBackground(shape(selected ? MINT : PANEL_ALT, selected ? MINT : LINE, 22));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(38));
+            params.rightMargin = dp(7);
+            groupSwitchRow.addView(chip, params);
+            chip.setOnClickListener(v -> {
+                selectedGroup = group;
+                selectedRepo = "";
+                getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit().putString("selected_group", selectedGroup).apply();
+                refreshGroupSwitch();
+                refreshRepoSwitch();
+                renderRuns();
+            });
+        }
+    }
+
+    private void refreshRepoSwitch() {
+        if (repoSwitchRow == null) return;
+        List<String> repos = currentGroupRepos();
         if (!selectedRepo.isEmpty() && !repos.contains(selectedRepo)) selectedRepo = "";
         repoSwitchRow.removeAllViews();
         List<String> tabs = new ArrayList<>();
@@ -614,16 +654,21 @@ public class MainActivity extends Activity {
         tabs.addAll(repos);
         for (String repo : tabs) {
             int count = 0;
-            for (JSONObject run : runs) if (repo.isEmpty() || repo.equals(run.optString("radarRepo", ""))) count++;
-            String base = repo.isEmpty() ? "All repos" : repo.substring(repo.lastIndexOf('/') + 1);
-            TextView chip = text(base + "  " + count, 12, repo.equals(selectedRepo) ? BG : MUTED, true);
+            for (JSONObject run : runs) {
+                if (repo.isEmpty() || repo.equals(run.optString("radarRepo", ""))) {
+                    if (selectedGroup.isEmpty() || repoGroups.get(selectedGroup).contains(run.optString("radarRepo", ""))) count++;
+                }
+            }
+            String base = repo.isEmpty() ? "All in group" : repo.substring(repo.lastIndexOf('/') + 1);
+            boolean selected = repo.equals(selectedRepo);
+            TextView chip = text(base + "  " + count, 12, selected ? BG : MUTED, true);
             chip.setGravity(Gravity.CENTER);
             chip.setSingleLine(true);
             chip.setMaxWidth(dp(190));
             chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            chip.setContentDescription(repo.isEmpty() ? "Show runs from all repositories" : "Show runs from " + repo);
+            chip.setContentDescription(repo.isEmpty() ? "Show runs from all repositories in this group" : "Show runs from " + repo);
             chip.setPadding(dp(14), dp(9), dp(14), dp(9));
-            chip.setBackground(shape(repo.equals(selectedRepo) ? MINT : PANEL_ALT, repo.equals(selectedRepo) ? MINT : LINE, 22));
+            chip.setBackground(shape(selected ? MINT : PANEL_ALT, selected ? MINT : LINE, 22));
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(38));
             params.rightMargin = dp(7);
             repoSwitchRow.addView(chip, params);
@@ -638,9 +683,167 @@ public class MainActivity extends Activity {
     private void refreshCurrentView() {
         List<String> names = new ArrayList<>();
         if (!selectedRepo.isEmpty()) names.add(selectedRepo);
-        else names.addAll(parseNames(repositoriesField.getText().toString()));
-        if (names.isEmpty()) { setMessage("Choose repositories in Connect first.", AMBER); return; }
+        else names.addAll(currentGroupRepos());
+        if (names.isEmpty()) { setMessage("Choose repositories in Connect first, or add repositories to this group.", AMBER); return; }
         startRunLoad(names);
+    }
+
+    private void showGroupManager() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(6), dp(18), dp(8));
+        TextView hint = text("Create groups such as Android builds or game ports, then assign repositories to each group.", 12, MUTED, false);
+        box.addView(hint, margin(0, 0, 0, 8));
+        Button create = button("Create group", true);
+        box.addView(create, new LinearLayout.LayoutParams(-1, dp(44)));
+        create.setOnClickListener(v -> { ((AlertDialog) create.getTag()).dismiss(); editRepoGroup(""); });
+        for (String name : new ArrayList<>(repoGroups.keySet())) {
+            TextView row = text(name + "  |  " + repoGroups.get(name).size() + " repos", 14, TEXT, true);
+            row.setPadding(dp(12), dp(13), dp(12), dp(13));
+            row.setBackground(shape(PANEL_ALT, LINE, 12));
+            box.addView(row, margin(0, 7, 0, 0));
+            row.setOnClickListener(v -> { ((AlertDialog) create.getTag()).dismiss(); editRepoGroup(name); });
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Repository groups")
+                .setView(box).setNegativeButton("Close", null).create();
+        create.setTag(dialog);
+        dialog.show();
+    }
+
+    private void editRepoGroup(String originalName) {
+        List<String> repos = availableRepos();
+        if (repos.isEmpty()) { setMessage("Discover or enter repositories before creating a group.", AMBER); return; }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(4), dp(18), dp(4));
+        EditText nameField = input("Group name", false);
+        nameField.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        nameField.setText(originalName);
+        box.addView(nameField, new LinearLayout.LayoutParams(-1, dp(48)));
+        TextView subtitle = text("Select repositories in this group", 12, MUTED, false);
+        box.addView(subtitle, margin(0, 8, 0, 4));
+        boolean[] checked = new boolean[repos.size()];
+        List<android.widget.CheckBox> checks = new ArrayList<>();
+        List<String> existing = repoGroups.get(originalName);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < repos.size(); i++) {
+            String repo = repos.get(i);
+            android.widget.CheckBox item = new android.widget.CheckBox(this);
+            item.setText(repo);
+            item.setTextColor(TEXT);
+            item.setTextSize(13);
+            item.setButtonTintList(android.content.res.ColorStateList.valueOf(MINT));
+            item.setChecked(existing != null && existing.contains(repo));
+            checked[i] = item.isChecked();
+            item.setOnCheckedChangeListener((button, value) -> checked[checks.indexOf(item)] = value);
+            checks.add(item);
+            list.addView(item);
+        }
+        scroll.addView(list);
+        box.addView(scroll, new LinearLayout.LayoutParams(-1, dp(Math.min(repos.size(), 7) * 48)));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(originalName.isEmpty() ? "New group" : "Edit group")
+                .setView(box).setNegativeButton("Cancel", null).setNeutralButton("Delete", null)
+                .setPositiveButton("Save group", null).create();
+        dialog.setOnShowListener(v -> {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setVisibility(originalName.isEmpty() ? View.GONE : View.VISIBLE);
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(button -> {
+                repoGroups.remove(originalName);
+                if (selectedGroup.equals(originalName)) selectedGroup = "";
+                persistGroups();
+                dialog.dismiss();
+                refreshGroupSwitch(); refreshRepoSwitch(); renderRuns();
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+                String name = nameField.getText().toString().trim();
+                List<String> members = new ArrayList<>();
+                for (int i = 0; i < repos.size(); i++) if (checked[i]) members.add(repos.get(i));
+                if (name.isEmpty() || members.isEmpty()) { setMessage("Enter a group name and select at least one repository.", AMBER); return; }
+                repoGroups.remove(originalName);
+                repoGroups.put(name, members);
+                if (selectedGroup.equals(originalName)) selectedGroup = name;
+                persistGroups();
+                dialog.dismiss();
+                refreshGroupSwitch(); refreshRepoSwitch(); renderRuns();
+            });
+        });
+        dialog.show();
+    }
+
+    private void persistGroups() {
+        JSONObject object = new JSONObject();
+        try {
+            for (Map.Entry<String, List<String>> entry : repoGroups.entrySet()) {
+                JSONArray members = new JSONArray();
+                for (String repo : entry.getValue()) members.put(repo);
+                object.put(entry.getKey(), members);
+            }
+        } catch (Exception ignored) { }
+        getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit()
+                .putString("repo_groups", object.toString()).putString("selected_group", selectedGroup).apply();
+    }
+
+    private void restoreGroups() {
+        try {
+            String raw = getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("repo_groups", "{}");
+            JSONObject object = new JSONObject(raw);
+            JSONArray names = object.names();
+            if (names == null) return;
+            for (int i = 0; i < names.length(); i++) {
+                String name = names.optString(i);
+                JSONArray members = object.optJSONArray(name);
+                List<String> repos = new ArrayList<>();
+                if (members != null) for (int j = 0; j < members.length(); j++) repos.add(members.optString(j));
+                if (!name.isEmpty() && !repos.isEmpty()) repoGroups.put(name, repos);
+            }
+            selectedGroup = getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("selected_group", "");
+            if (!repoGroups.containsKey(selectedGroup)) selectedGroup = "";
+        } catch (Exception ignored) { repoGroups.clear(); selectedGroup = ""; }
+    }
+
+    private void renderRuns() {
+        if (runList == null) return;
+        int active = 0, failed = 0, passed = 0;
+        int repoRunCount = 0;
+        Set<String> groupRepos = selectedGroup.isEmpty() ? null : new HashSet<>(repoGroups.get(selectedGroup));
+        List<JSONObject> visible = new ArrayList<>();
+        for (JSONObject run : runs) {
+            String repo = run.optString("radarRepo", "");
+            if (groupRepos != null && !groupRepos.contains(repo)) continue;
+            if (!selectedRepo.isEmpty() && !selectedRepo.equals(repo)) continue;
+            repoRunCount++;
+            String state = status(run);
+            if (state.equals("running") || state.equals("queued")) active++;
+            if (state.equals("failure")) failed++;
+            if (state.equals("success")) passed++;
+            boolean include = currentFilter.equals("all")
+                    || currentFilter.equals("active") && (state.equals("running") || state.equals("queued"))
+                    || currentFilter.equals("failure") && state.equals("failure")
+                    || currentFilter.equals("success") && state.equals("success");
+            if (include) visible.add(run);
+        }
+        Collections.sort(visible, (a, b) -> {
+            int order = a.optString("created_at", "").compareTo(b.optString("created_at", ""));
+            return runSort.equals("newest") ? -order : order;
+        });
+        totalValue.setText(String.valueOf(repoRunCount));
+        activeValue.setText(String.valueOf(active));
+        failedValue.setText(String.valueOf(failed));
+        passedValue.setText(String.valueOf(passed));
+        runList.removeAllViews();
+        if (visible.isEmpty()) {
+            String message = repoRunCount == 0
+                    ? (selectedGroup.isEmpty() ? (runs.isEmpty() ? "No runs yet. Connect GitHub to get started." : "No recent runs for this repository.") : "No recent runs in this group yet.")
+                    : "No runs match this filter.";
+            TextView empty = text(message, 13, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(18), dp(24), dp(18), dp(24));
+            empty.setBackground(shape(PANEL_ALT, LINE, 16));
+            runList.addView(empty);
+            return;
+        }
+        for (JSONObject run : visible) runList.addView(runCard(run), margin(0, 0, 0, 8));
     }
 
     private View runCard(JSONObject run) {
@@ -661,10 +864,8 @@ public class MainActivity extends Activity {
         bp.leftMargin = dp(8);
         top.addView(badge, bp);
         card.addView(top);
-        if (selectedRepo.isEmpty()) {
-            TextView repo = text(run.optString("radarRepo", ""), 11, MINT, true);
-            card.addView(repo, margin(0, 6, 0, 1));
-        }
+        TextView repo = text(run.optString("radarRepo", ""), 11, MINT, true);
+        card.addView(repo, margin(0, 6, 0, 1));
         String branch = run.optString("head_branch", "branch?");
         String event = run.optString("event", "");
         String detail = "#" + run.optString("run_number", "-") + "  |  " + branch + (event.isEmpty() ? "" : "  |  " + event);
