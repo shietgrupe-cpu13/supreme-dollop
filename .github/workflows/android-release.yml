@@ -1,0 +1,88 @@
+name: Build and release Workflow Radar APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: workflow-radar-release
+  cancel-in-progress: true
+
+jobs:
+  android-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle and cache dependencies
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+
+      - name: Create temporary signing key and build release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/workflow-radar-release.p12"
+          KEY_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEY_PASSWORD"
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE_PATH" \
+            -storetype PKCS12 \
+            -alias workflowradar \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$KEY_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -dname "CN=Workflow Radar, OU=Development, O=Workflow Radar, C=PH"
+          echo "RADAR_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "RADAR_KEYSTORE_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "RADAR_KEY_ALIAS=workflowradar" >> "$GITHUB_ENV"
+          echo "RADAR_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+
+          gradle --no-daemon --stacktrace -p android assembleRelease
+          cp android/app/build/outputs/apk/release/app-release.apk Workflow-Radar.apk
+
+      - name: Keep APK as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Workflow-Radar-release-apk
+          path: Workflow-Radar.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Update latest downloadable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          git tag --force latest "$GITHUB_SHA"
+          git push --force origin refs/tags/latest
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest \
+              --title "Workflow Radar - Latest APK" \
+              --notes "Latest automatically built Workflow Radar Android release. Download Workflow-Radar.apk below."
+          else
+            gh release create latest \
+              --title "Workflow Radar - Latest APK" \
+              --notes "Latest automatically built Workflow Radar Android release. Download Workflow-Radar.apk below." \
+              --target "$GITHUB_SHA" \
+              --latest
+          fi
+
+          gh release upload latest Workflow-Radar.apk --clobber
+

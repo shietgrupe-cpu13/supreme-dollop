@@ -1,23 +1,24 @@
-# Workflow Radar
+# Workflow Radar for Android
 
-A mobile-friendly, installable web app for monitoring GitHub Actions runs across repositories.
+Workflow Radar is a native Android monitor for GitHub Actions. It discovers repositories accessible to a fine-grained personal access token, loads recent workflow runs, shows active/failed/passed counts, and filters the run list. Tap a run to open it on GitHub.
 
-## Features
+## PAT permissions
 
-- Monitor public repositories without signing in.
-- Enter a fine-grained GitHub personal access token to find accessible repositories and read runs from private repositories.
-- Filter recent runs by active, failed, and successful status; open a run directly on GitHub.
-- Keep the token in page memory only. It is not written to source files, local storage, or the service worker cache.
-- Save only the repository list in the current browser.
-- Install as a web app on supported mobile browsers and load its shell offline. Run data requires an internet connection.
+Create a fine-grained token and grant **Actions: Read-only** and **Metadata: Read-only** on the repositories to monitor. Enter it in the app. The token is held in app memory only; it is not written to preferences or files. Clearing the field or closing the app discards it. Public repositories can also be entered manually without a token.
 
-## Token permissions
+## Get the APK
 
-Create a fine-grained token restricted to the repositories you want to monitor. Grant **Actions: Read-only** and **Metadata: Read-only**. Never paste a token into source code or commit it to this repository. Clear the field or close the app to discard it.
+GitHub Actions builds a signed release APK whenever code is pushed to `main` and updates the `latest` GitHub Release with `Workflow-Radar.apk`. The Actions run also keeps the APK as a 30-day artifact.
 
-## Run locally
+The automated release uses a temporary signing key because this repository has no private signing secret configured. To install an APK from a later run over an earlier one, uninstall the earlier app first. This erases the app's local data; the PAT is not saved by the app.
 
-Open `index.html` for public repository monitoring. Some browsers restrict API requests from `file://`; serve the folder over HTTP for reliable local use. GitHub Pages also serves the app over HTTPS and supports installation on compatible devices.
+## Build locally
 
-The app uses GitHub's REST API directly from the browser. It does not send credentials to a separate server.
+Install JDK 17, Android SDK Platform 35, and Gradle 8.13, then run:
+
+```sh
+gradle -p android assembleRelease
+```
+
+The root `index.html` remains the earlier browser prototype. The Android application source is in `android/`.
 

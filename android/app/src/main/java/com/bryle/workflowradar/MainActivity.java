@@ -1,0 +1,644 @@
+package com.bryle.workflowradar;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.content.Context;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.Duration;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final int BG = Color.rgb(10, 17, 24);
+    private static final int PANEL = Color.rgb(18, 29, 41);
+    private static final int PANEL_ALT = Color.rgb(13, 22, 31);
+    private static final int LINE = Color.rgb(42, 59, 75);
+    private static final int TEXT = Color.rgb(239, 246, 252);
+    private static final int MUTED = Color.rgb(151, 168, 185);
+    private static final int MINT = Color.rgb(118, 228, 209);
+    private static final int GREEN = Color.rgb(115, 220, 153);
+    private static final int RED = Color.rgb(255, 130, 141);
+    private static final int BLUE = Color.rgb(126, 184, 255);
+    private static final int AMBER = Color.rgb(255, 198, 110);
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final List<JSONObject> runs = new ArrayList<>();
+    private String tokenInMemory = "";
+    private String currentFilter = "all";
+    private EditText tokenField;
+    private EditText repositoriesField;
+    private TextView messageView;
+    private TextView totalValue;
+    private TextView activeValue;
+    private TextView failedValue;
+    private TextView passedValue;
+    private TextView updatedView;
+    private LinearLayout runList;
+    private Button findButton;
+    private Button loadButton;
+    private Button refreshButton;
+    private boolean tokenVisible = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        getWindow().getDecorView().setSystemUiVisibility(0);
+        setContentView(buildScreen());
+        showEmptyState("Connect GitHub or add repositories below to see recent runs.");
+    }
+
+    @Override
+    protected void onDestroy() {
+        worker.shutdownNow();
+        tokenInMemory = "";
+        super.onDestroy();
+    }
+
+    private View buildScreen() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(BG);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(22), dp(12), dp(22), dp(10));
+        TextView brand = text("WORKFLOW RADAR", 12, MINT, true);
+        brand.setLetterSpacing(0.12f);
+        header.addView(brand, new LinearLayout.LayoutParams(0, dp(38), 1));
+        TextView badge = text("GITHUB ACTIONS", 10, MUTED, true);
+        badge.setPadding(dp(11), dp(8), dp(11), dp(8));
+        badge.setBackground(shape(PANEL_ALT, LINE, 24));
+        header.addView(badge);
+        page.addView(header);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(34));
+        scroll.addView(content);
+
+        TextView eyebrow = text("YOUR CI, AT A GLANCE", 11, MINT, true);
+        eyebrow.setLetterSpacing(0.1f);
+        content.addView(eyebrow, margin(0, 8, 0, 8));
+        TextView hero = text("Every run.\nOne clear view.", 35, TEXT, true);
+        hero.setLineSpacing(dp(1), 1f);
+        content.addView(hero, margin(0, 0, 0, 8));
+        TextView description = text("Track builds across your GitHub repositories, including private projects.", 14, MUTED, false);
+        content.addView(description, margin(0, 0, 0, 20));
+
+        LinearLayout connectCard = card();
+        content.addView(connectCard, margin(0, 0, 0, 14));
+        addSectionTitle(connectCard, "Connect GitHub", "Use a fine-grained token with read-only access.");
+        addLabel(connectCard, "PERSONAL ACCESS TOKEN");
+        LinearLayout tokenRow = new LinearLayout(this);
+        tokenRow.setGravity(Gravity.CENTER_VERTICAL);
+        tokenField = input("github_pat_...", false);
+        tokenRow.addView(tokenField, new LinearLayout.LayoutParams(0, dp(52), 1));
+        Button toggle = button("Show", false);
+        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(dp(70), dp(48));
+        toggleParams.leftMargin = dp(8);
+        tokenRow.addView(toggle, toggleParams);
+        toggle.setOnClickListener(v -> {
+            tokenVisible = !tokenVisible;
+            int cursor = tokenField.getSelectionStart();
+            tokenField.setInputType(InputType.TYPE_CLASS_TEXT | (tokenVisible ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            tokenField.setSelection(Math.max(0, cursor));
+            toggle.setText(tokenVisible ? "Hide" : "Show");
+        });
+        connectCard.addView(tokenRow);
+        TextView tokenHint = text("Actions: Read-only + Metadata: Read-only. The token stays in memory and is never saved.", 11, MUTED, false);
+        connectCard.addView(tokenHint, margin(0, 7, 0, 12));
+
+        findButton = button("Find repos and load runs", true);
+        connectCard.addView(findButton, fullButtonParams());
+        findButton.setOnClickListener(v -> discoverAndLoad());
+        Button clear = button("Clear token", false);
+        LinearLayout.LayoutParams clearParams = fullButtonParams();
+        clearParams.topMargin = dp(8);
+        connectCard.addView(clear, clearParams);
+        clear.setOnClickListener(v -> {
+            tokenInMemory = "";
+            tokenField.setText("");
+            setMessage("Token cleared from memory.", MUTED);
+        });
+
+        addLabel(connectCard, "OR ENTER REPOSITORIES MANUALLY");
+        repositoriesField = input("owner/repository", true);
+        repositoriesField.setMinLines(2);
+        repositoriesField.setMaxLines(5);
+        repositoriesField.setGravity(Gravity.TOP | Gravity.START);
+        repositoriesField.setHint("owner/repository");
+        repositoriesField.setTextColor(TEXT);
+        connectCard.addView(repositoriesField, margin(0, 0, 0, 9));
+        loadButton = button("Load workflow runs", false);
+        connectCard.addView(loadButton, fullButtonParams());
+        loadButton.setOnClickListener(v -> loadRunsFromField());
+
+        LinearLayout activityCard = card();
+        content.addView(activityCard, margin(0, 0, 0, 14));
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout titleStack = new LinearLayout(this);
+        titleStack.setOrientation(LinearLayout.VERTICAL);
+        titleStack.addView(text("Recent activity", 19, TEXT, true));
+        updatedView = text("Waiting for repositories", 11, MUTED, false);
+        titleStack.addView(updatedView, margin(0, 4, 0, 0));
+        titleRow.addView(titleStack, new LinearLayout.LayoutParams(0, -2, 1));
+        refreshButton = button("Refresh", false);
+        titleRow.addView(refreshButton, new LinearLayout.LayoutParams(dp(86), dp(40)));
+        refreshButton.setOnClickListener(v -> loadRunsFromField());
+        activityCard.addView(titleRow);
+
+        LinearLayout stats = new LinearLayout(this);
+        stats.setOrientation(LinearLayout.HORIZONTAL);
+        stats.setPadding(0, dp(16), 0, dp(12));
+        totalValue = addStat(stats, "RUNS", 0);
+        activeValue = addStat(stats, "ACTIVE", 1);
+        failedValue = addStat(stats, "FAILED", 2);
+        passedValue = addStat(stats, "PASSED", 3);
+        activityCard.addView(stats);
+
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout filters = new LinearLayout(this);
+        filters.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] options = {{"All", "all"}, {"Active", "active"}, {"Failed", "failure"}, {"Passed", "success"}};
+        for (String[] option : options) {
+            TextView chip = text(option[0], 12, MUTED, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(14), dp(9), dp(14), dp(9));
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, dp(36));
+            cp.rightMargin = dp(7);
+            filters.addView(chip, cp);
+            chip.setOnClickListener(v -> {
+                currentFilter = option[1];
+                for (int i = 0; i < filters.getChildCount(); i++) {
+                    TextView item = (TextView) filters.getChildAt(i);
+                    boolean selected = item.getText().toString().equals(option[0]);
+                    item.setTextColor(selected ? BG : MUTED);
+                    item.setBackground(shape(selected ? MINT : PANEL_ALT, selected ? MINT : LINE, 24));
+                }
+                renderRuns();
+            });
+        }
+        filterScroll.addView(filters);
+        activityCard.addView(filterScroll, margin(0, 0, 0, 10));
+        TextView firstChip = (TextView) filters.getChildAt(0);
+        firstChip.setTextColor(BG);
+        firstChip.setBackground(shape(MINT, MINT, 24));
+
+        messageView = text("Ready", 11, MUTED, false);
+        messageView.setMinHeight(dp(22));
+        activityCard.addView(messageView, margin(0, 0, 0, 8));
+        runList = new LinearLayout(this);
+        runList.setOrientation(LinearLayout.VERTICAL);
+        activityCard.addView(runList);
+
+        TextView privacy = text("Your token is used only for GitHub API requests from this app. It is not stored on disk or sent to another server.", 11, MUTED, false);
+        privacy.setPadding(dp(2), dp(4), dp(2), dp(8));
+        content.addView(privacy);
+        TextView footer = text("READ-ONLY MONITOR  |  UP TO 100 RUNS PER REPO", 9, MUTED, true);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(8), 0, dp(10));
+        content.addView(footer);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return page;
+    }
+
+    private void discoverAndLoad() {
+        String candidate = tokenField.getText().toString().trim();
+        if (candidate.isEmpty()) {
+            setMessage("Enter a PAT to discover repositories. You can also enter public repos manually.", AMBER);
+            return;
+        }
+        tokenInMemory = candidate;
+        setBusy(true, "Finding repositories you can access...");
+        worker.execute(() -> {
+            try {
+                List<String> found = fetchRepositories();
+                runOnUiThread(() -> {
+                    repositoriesField.setText(join(found));
+                    if (found.isEmpty()) {
+                        setBusy(false, "No repositories found for this token.", AMBER);
+                        return;
+                    }
+                    startRunLoad(found);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> setBusy(false, friendlyError(e), RED));
+            }
+        });
+    }
+
+    private void loadRunsFromField() {
+        tokenInMemory = tokenField.getText().toString().trim();
+        List<String> names = parseNames(repositoriesField.getText().toString());
+        if (names.isEmpty()) {
+            setMessage("Enter at least one repository as owner/name.", AMBER);
+            return;
+        }
+        hideKeyboard();
+        startRunLoad(names);
+    }
+
+    private void startRunLoad(List<String> names) {
+        setBusy(true, "Loading recent workflow runs...");
+        worker.execute(() -> {
+            List<JSONObject> collected = new ArrayList<>();
+            List<String> errors = new ArrayList<>();
+            for (String name : names) {
+                if (!name.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) {
+                    errors.add(name + ": invalid owner/repository");
+                    continue;
+                }
+                try {
+                    String[] parts = name.split("/", 2);
+                    JSONObject response = request("/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs?per_page=100");
+                    JSONArray items = response.optJSONArray("workflow_runs");
+                    if (items == null) continue;
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject run = items.optJSONObject(i);
+                        if (run != null) {
+                            run.put("radarRepo", name);
+                            collected.add(run);
+                        }
+                    }
+                } catch (Exception e) {
+                    errors.add(name + ": " + shortError(e));
+                }
+            }
+            Collections.sort(collected, (a, b) -> b.optString("created_at").compareTo(a.optString("created_at")));
+            runOnUiThread(() -> {
+                runs.clear();
+                runs.addAll(collected);
+                updatedView.setText("Updated " + DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.now()) + "  |  " + names.size() + " repos");
+                setBusy(false, errors.isEmpty() ? "Loaded " + runs.size() + " workflow runs." : errors.size() + " repo(s) could not load. " + errors.get(0), errors.isEmpty() ? GREEN : AMBER);
+                renderRuns();
+            });
+        });
+    }
+
+    private List<String> fetchRepositories() throws Exception {
+        List<String> found = new ArrayList<>();
+        for (int page = 1; page <= 10; page++) {
+            JSONArray items = requestArray("/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=" + page);
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject repo = items.optJSONObject(i);
+                if (repo != null && !repo.optBoolean("archived", false)) found.add(repo.optString("full_name"));
+            }
+            if (items.length() < 100) break;
+        }
+        return found;
+    }
+
+    private JSONObject requestObject(String path) throws Exception {
+        String body = requestBody(path);
+        return new JSONObject(body);
+    }
+
+    private JSONArray requestArray(String path) throws Exception {
+        return new JSONArray(requestBody(path));
+    }
+
+    private JSONObject request(String path) throws Exception { return requestObject(path); }
+
+    private String requestBody(String path) throws Exception {
+        HttpURLConnection connection = (HttpURLConnection) new URL("https://api.github.com" + path).openConnection();
+        connection.setRequestMethod("GET");
+        connection.setConnectTimeout(15000);
+        connection.setReadTimeout(20000);
+        connection.setRequestProperty("Accept", "application/vnd.github+json");
+        connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+        connection.setRequestProperty("User-Agent", "Workflow-Radar-Android");
+        if (!tokenInMemory.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + tokenInMemory);
+        int code = connection.getResponseCode();
+        InputStream stream = code >= 200 && code < 400 ? connection.getInputStream() : connection.getErrorStream();
+        String body = readAll(stream);
+        connection.disconnect();
+        if (code < 200 || code >= 300) {
+            String detail = body;
+            try { detail = new JSONObject(body).optString("message", body); } catch (Exception ignored) { }
+            throw new Exception("GitHub " + code + ": " + detail);
+        }
+        return body;
+    }
+
+    private String readAll(InputStream input) throws Exception {
+        if (input == null) return "";
+        try (InputStream in = input; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+            return out.toString(StandardCharsets.UTF_8.name());
+        }
+    }
+
+    private void renderRuns() {
+        if (runList == null) return;
+        int active = 0, failed = 0, passed = 0;
+        List<JSONObject> visible = new ArrayList<>();
+        for (JSONObject run : runs) {
+            String state = status(run);
+            if (state.equals("running") || state.equals("queued")) active++;
+            if (state.equals("failure")) failed++;
+            if (state.equals("success")) passed++;
+            boolean include = currentFilter.equals("all")
+                    || currentFilter.equals("active") && (state.equals("running") || state.equals("queued"))
+                    || currentFilter.equals("failure") && state.equals("failure")
+                    || currentFilter.equals("success") && state.equals("success");
+            if (include) visible.add(run);
+        }
+        totalValue.setText(String.valueOf(runs.size()));
+        activeValue.setText(String.valueOf(active));
+        failedValue.setText(String.valueOf(failed));
+        passedValue.setText(String.valueOf(passed));
+        runList.removeAllViews();
+        if (visible.isEmpty()) {
+            String message = runs.isEmpty() ? "No runs yet. Discover repositories or add one manually." : "No runs match this filter.";
+            TextView empty = text(message, 13, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(18), dp(24), dp(18), dp(24));
+            empty.setBackground(shape(PANEL_ALT, LINE, 16));
+            runList.addView(empty);
+            return;
+        }
+        for (int i = 0; i < Math.min(visible.size(), 100); i++) {
+            JSONObject run = visible.get(i);
+            runList.addView(runCard(run), margin(0, 0, 0, 8));
+        }
+    }
+
+    private View runCard(JSONObject run) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(13), dp(14), dp(13));
+        card.setBackground(shape(PANEL_ALT, LINE, 15));
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text(run.optString("name", run.optString("display_title", "Workflow run")), 14, TEXT, true);
+        title.setMaxLines(2);
+        top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        String state = status(run);
+        TextView badge = text(labelFor(state), 10, colorFor(state), true);
+        badge.setPadding(dp(9), dp(6), dp(9), dp(6));
+        badge.setBackground(shape(withAlpha(colorFor(state), 35), withAlpha(colorFor(state), 90), 18));
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2);
+        bp.leftMargin = dp(8);
+        top.addView(badge, bp);
+        card.addView(top);
+        TextView repo = text(run.optString("radarRepo", ""), 11, MINT, true);
+        card.addView(repo, margin(0, 8, 0, 2));
+        String branch = run.optString("head_branch", "branch?");
+        String event = run.optString("event", "");
+        String detail = "#" + run.optString("run_number", "-") + "  |  " + branch + (event.isEmpty() ? "" : "  |  " + event);
+        card.addView(text(detail, 10, MUTED, false), margin(0, 2, 0, 0));
+        String timing = duration(run) + "  |  " + formatDate(run.optString("created_at", ""));
+        card.addView(text(timing, 10, MUTED, false), margin(0, 5, 0, 0));
+        card.setOnClickListener(v -> {
+            String url = run.optString("html_url", "");
+            if (!url.isEmpty()) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        });
+        return card;
+    }
+
+    private String status(JSONObject run) {
+        String status = run.optString("status", "");
+        if (status.equals("in_progress")) return "running";
+        if (status.equals("queued") || status.equals("waiting") || status.equals("requested") || status.equals("pending")) return "queued";
+        String conclusion = run.optString("conclusion", status);
+        if (conclusion.equals("success")) return "success";
+        if (conclusion.equals("failure") || conclusion.equals("timed_out") || conclusion.equals("action_required")) return "failure";
+        return "neutral";
+    }
+
+    private String labelFor(String state) {
+        if (state.equals("running")) return "RUNNING";
+        if (state.equals("queued")) return "QUEUED";
+        if (state.equals("failure")) return "FAILED";
+        if (state.equals("success")) return "PASSED";
+        return "DONE";
+    }
+
+    private int colorFor(String state) {
+        if (state.equals("running")) return BLUE;
+        if (state.equals("queued")) return AMBER;
+        if (state.equals("failure")) return RED;
+        if (state.equals("success")) return GREEN;
+        return MUTED;
+    }
+
+    private String duration(JSONObject run) {
+        try {
+            Instant start = Instant.parse(run.optString("run_started_at", run.optString("created_at")));
+            String endText = run.optString("updated_at", "");
+            Instant end = endText.isEmpty() ? Instant.now() : Instant.parse(endText);
+            long minutes = Math.max(0, Duration.between(start, end).toMinutes());
+            return minutes < 60 ? minutes + " min" : (minutes / 60) + "h " + (minutes % 60) + "m";
+        } catch (Exception ignored) { return "Duration n/a"; }
+    }
+
+    private String formatDate(String value) {
+        try { return DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.parse(value)); }
+        catch (Exception ignored) { return "Date n/a"; }
+    }
+
+    private void showEmptyState(String text) {
+        if (runList == null) return;
+        runList.removeAllViews();
+        TextView empty = text(text, 13, MUTED, false);
+        empty.setGravity(Gravity.CENTER);
+        empty.setPadding(dp(18), dp(24), dp(18), dp(24));
+        empty.setBackground(shape(PANEL_ALT, LINE, 16));
+        runList.addView(empty);
+    }
+
+    private List<String> parseNames(String input) {
+        List<String> result = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String line : input.split("\\R")) {
+            String name = line.trim();
+            if (!name.isEmpty() && seen.add(name)) result.add(name);
+        }
+        return result;
+    }
+
+    private String join(List<String> items) {
+        StringBuilder out = new StringBuilder();
+        for (String item : items) {
+            if (out.length() > 0) out.append('\n');
+            out.append(item);
+        }
+        return out.toString();
+    }
+
+    private String enc(String value) throws Exception { return URLEncoder.encode(value, "UTF-8"); }
+
+    private String friendlyError(Exception e) {
+        String message = shortError(e);
+        if (message.contains("401")) return "GitHub rejected this token. Check it and try again.";
+        if (message.contains("403")) return "Access denied or API rate limit reached. Check token permissions.";
+        return message;
+    }
+
+    private String shortError(Exception e) {
+        String message = e.getMessage() == null ? "Request failed" : e.getMessage();
+        return message.length() > 160 ? message.substring(0, 160) + "..." : message;
+    }
+
+    private void setBusy(boolean busy, String message) { setBusy(busy, message, MUTED); }
+
+    private void setBusy(boolean busy, String message, int color) {
+        findButton.setEnabled(!busy);
+        loadButton.setEnabled(!busy);
+        refreshButton.setEnabled(!busy);
+        findButton.setAlpha(busy ? 0.6f : 1f);
+        loadButton.setAlpha(busy ? 0.6f : 1f);
+        refreshButton.setAlpha(busy ? 0.6f : 1f);
+        setMessage(message, color);
+    }
+
+    private void setMessage(String message, int color) {
+        if (messageView != null) {
+            messageView.setText(message);
+            messageView.setTextColor(color);
+        }
+    }
+
+    private void hideKeyboard() {
+        try {
+            InputMethodManager manager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (manager != null) manager.hideSoftInputFromWindow(repositoriesField.getWindowToken(), 0);
+            repositoriesField.clearFocus();
+        } catch (Exception ignored) { }
+    }
+
+    private LinearLayout card() {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
+        view.setPadding(dp(17), dp(17), dp(17), dp(17));
+        view.setBackground(shape(PANEL, LINE, 20));
+        return view;
+    }
+
+    private void addSectionTitle(LinearLayout parent, String title, String subtitle) {
+        parent.addView(text(title, 18, TEXT, true));
+        parent.addView(text(subtitle, 12, MUTED, false), margin(0, 4, 0, 10));
+    }
+
+    private void addLabel(LinearLayout parent, String label) {
+        TextView view = text(label, 10, MUTED, true);
+        view.setLetterSpacing(0.07f);
+        parent.addView(view, margin(0, 11, 0, 6));
+    }
+
+    private TextView addStat(LinearLayout row, String label, int index) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(10), dp(10), dp(7), dp(10));
+        box.setBackground(shape(PANEL_ALT, LINE, 13));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(67), 1);
+        if (index > 0) params.leftMargin = dp(6);
+        row.addView(box, params);
+        TextView value = text("0", 21, TEXT, true);
+        box.addView(value);
+        TextView caption = text(label, 9, MUTED, true);
+        caption.setLetterSpacing(0.06f);
+        box.addView(caption, margin(0, 2, 0, 0));
+        return value;
+    }
+
+    private EditText input(String hint, boolean multiline) {
+        EditText field = new EditText(this);
+        field.setSingleLine(!multiline);
+        field.setTextSize(13);
+        field.setTextColor(TEXT);
+        field.setHintTextColor(MUTED);
+        field.setHint(hint);
+        field.setPadding(dp(12), dp(10), dp(12), dp(10));
+        field.setBackground(shape(PANEL_ALT, LINE, 13));
+        if (!multiline) field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        return field;
+    }
+
+    private Button button(String label, boolean primary) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextSize(13);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setTextColor(primary ? BG : TEXT);
+        button.setMinHeight(dp(44));
+        button.setPadding(dp(12), 0, dp(12), 0);
+        button.setBackground(shape(primary ? MINT : PANEL_ALT, primary ? MINT : LINE, 13));
+        return button;
+    }
+
+    private TextView text(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
+        return view;
+    }
+
+    private GradientDrawable shape(int fill, int stroke, int radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fill);
+        drawable.setCornerRadius(dp(radius));
+        drawable.setStroke(dp(1), stroke);
+        return drawable;
+    }
+
+    private int withAlpha(int color, int alpha) { return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color)); }
+
+    private LinearLayout.LayoutParams fullButtonParams() {
+        return new LinearLayout.LayoutParams(-1, dp(48));
+    }
+
+    private LinearLayout.LayoutParams margin(int left, int top, int right, int bottom) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.setMargins(dp(left), dp(top), dp(right), dp(bottom));
+        return params;
+    }
+
+    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+}
+
