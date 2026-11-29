@@ -12,6 +12,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
@@ -27,6 +30,12 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.Duration;
@@ -54,6 +63,8 @@ public class MainActivity extends Activity {
     private static final int RED = Color.rgb(255, 130, 141);
     private static final int BLUE = Color.rgb(126, 184, 255);
     private static final int AMBER = Color.rgb(255, 198, 110);
+    private static final String KEY_ALIAS = "workflow_radar_pat_key";
+    private static final String PREFS = "workflow_radar_secure";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final List<JSONObject> runs = new ArrayList<>();
@@ -71,7 +82,6 @@ public class MainActivity extends Activity {
     private Button findButton;
     private Button loadButton;
     private Button refreshButton;
-    private boolean tokenVisible = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -80,6 +90,8 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         getWindow().getDecorView().setSystemUiVisibility(0);
         setContentView(buildScreen());
+        try { tokenInMemory = readSavedToken(); } catch (Exception ignored) { tokenInMemory = ""; }
+        if (!tokenInMemory.isEmpty()) setMessage("Encrypted token loaded. Add repos or discover them.", GREEN);
         showEmptyState("Connect GitHub or add repositories below to see recent runs.");
     }
 
@@ -131,19 +143,8 @@ public class MainActivity extends Activity {
         tokenRow.setGravity(Gravity.CENTER_VERTICAL);
         tokenField = input("github_pat_...", false);
         tokenRow.addView(tokenField, new LinearLayout.LayoutParams(0, dp(52), 1));
-        Button toggle = button("Show", false);
-        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(dp(70), dp(48));
-        toggleParams.leftMargin = dp(8);
-        tokenRow.addView(toggle, toggleParams);
-        toggle.setOnClickListener(v -> {
-            tokenVisible = !tokenVisible;
-            int cursor = tokenField.getSelectionStart();
-            tokenField.setInputType(InputType.TYPE_CLASS_TEXT | (tokenVisible ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD));
-            tokenField.setSelection(Math.max(0, cursor));
-            toggle.setText(tokenVisible ? "Hide" : "Show");
-        });
         connectCard.addView(tokenRow);
-        TextView tokenHint = text("Actions: Read-only + Metadata: Read-only. The token stays in memory and is never saved.", 11, MUTED, false);
+        TextView tokenHint = text("Actions: Read-only + Metadata: Read-only. Saved encrypted on this device and hidden after entry.", 11, MUTED, false);
         connectCard.addView(tokenHint, margin(0, 7, 0, 12));
 
         findButton = button("Find repos and load runs", true);
@@ -156,7 +157,8 @@ public class MainActivity extends Activity {
         clear.setOnClickListener(v -> {
             tokenInMemory = "";
             tokenField.setText("");
-            setMessage("Token cleared from memory.", MUTED);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().clear().apply();
+            setMessage("Saved token removed from this device.", MUTED);
         });
 
         addLabel(connectCard, "OR ENTER REPOSITORIES MANUALLY");
@@ -234,7 +236,7 @@ public class MainActivity extends Activity {
         TextView privacy = text("Your token is used only for GitHub API requests from this app. It is not stored on disk or sent to another server.", 11, MUTED, false);
         privacy.setPadding(dp(2), dp(4), dp(2), dp(8));
         content.addView(privacy);
-        TextView footer = text("READ-ONLY MONITOR  |  UP TO 100 RUNS PER REPO", 9, MUTED, true);
+        TextView footer = text("READ-ONLY MONITOR  |  LATEST 10 RUNS", 9, MUTED, true);
         footer.setGravity(Gravity.CENTER);
         footer.setPadding(0, dp(8), 0, dp(10));
         content.addView(footer);
@@ -248,7 +250,8 @@ public class MainActivity extends Activity {
             setMessage("Enter a PAT to discover repositories. You can also enter public repos manually.", AMBER);
             return;
         }
-        tokenInMemory = candidate;
+        try { saveToken(candidate); tokenInMemory = candidate; tokenField.setText(""); }
+        catch (Exception e) { setMessage("Could not securely save token: " + shortError(e), RED); return; }
         setBusy(true, "Finding repositories you can access...");
         worker.execute(() -> {
             try {
@@ -268,7 +271,14 @@ public class MainActivity extends Activity {
     }
 
     private void loadRunsFromField() {
-        tokenInMemory = tokenField.getText().toString().trim();
+        String entered = tokenField.getText().toString().trim();
+        if (!entered.isEmpty()) {
+            try { saveToken(entered); tokenInMemory = entered; tokenField.setText(""); }
+            catch (Exception e) { setMessage("Could not securely save token: " + shortError(e), RED); return; }
+        }
+        if (tokenInMemory.isEmpty()) {
+            try { tokenInMemory = readSavedToken(); } catch (Exception ignored) { tokenInMemory = ""; }
+        }
         List<String> names = parseNames(repositoriesField.getText().toString());
         if (names.isEmpty()) {
             setMessage("Enter at least one repository as owner/name.", AMBER);
@@ -283,14 +293,18 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             List<JSONObject> collected = new ArrayList<>();
             List<String> errors = new ArrayList<>();
-            for (String name : names) {
+            final int total = names.size();
+            for (int index = 0; index < total; index++) {
+                String name = names.get(index);
+                final int completed = index + 1;
+                runOnUiThread(() -> setMessage("Loading repos " + completed + "/" + total + " (" + (completed * 100 / total) + "%) � " + name, BLUE));
                 if (!name.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) {
                     errors.add(name + ": invalid owner/repository");
                     continue;
                 }
                 try {
                     String[] parts = name.split("/", 2);
-                    JSONObject response = request("/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs?per_page=100");
+                    JSONObject response = request("/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs?per_page=10");
                     JSONArray items = response.optJSONArray("workflow_runs");
                     if (items == null) continue;
                     for (int i = 0; i < items.length(); i++) {
@@ -305,11 +319,13 @@ public class MainActivity extends Activity {
                 }
             }
             Collections.sort(collected, (a, b) -> b.optString("created_at").compareTo(a.optString("created_at")));
+            if (collected.size() > 10) collected = new ArrayList<>(collected.subList(0, 10));
+            final List<JSONObject> latestRuns = collected;
             runOnUiThread(() -> {
                 runs.clear();
-                runs.addAll(collected);
+                runs.addAll(latestRuns);
                 updatedView.setText("Updated " + DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.now()) + "  |  " + names.size() + " repos");
-                setBusy(false, errors.isEmpty() ? "Loaded " + runs.size() + " workflow runs." : errors.size() + " repo(s) could not load. " + errors.get(0), errors.isEmpty() ? GREEN : AMBER);
+                setBusy(false, errors.isEmpty() ? "Loaded latest " + runs.size() + " runs across " + names.size() + " repos." : errors.size() + " repo(s) could not load. " + errors.get(0), errors.isEmpty() ? GREEN : AMBER);
                 renderRuns();
             });
         });
@@ -318,6 +334,8 @@ public class MainActivity extends Activity {
     private List<String> fetchRepositories() throws Exception {
         List<String> found = new ArrayList<>();
         for (int page = 1; page <= 10; page++) {
+            final int currentPage = page;
+            runOnUiThread(() -> setMessage("Finding repositories � page " + currentPage + "/10", BLUE));
             JSONArray items = requestArray("/user/repos?visibility=all&affiliation=owner,collaborator,organization_member&sort=updated&per_page=100&page=" + page);
             for (int i = 0; i < items.length(); i++) {
                 JSONObject repo = items.optJSONObject(i);
@@ -399,7 +417,7 @@ public class MainActivity extends Activity {
             runList.addView(empty);
             return;
         }
-        for (int i = 0; i < Math.min(visible.size(), 100); i++) {
+        for (int i = 0; i < Math.min(visible.size(), 10); i++) {
             JSONObject run = visible.get(i);
             runList.addView(runCard(run), margin(0, 0, 0, 8));
         }
@@ -515,6 +533,35 @@ public class MainActivity extends Activity {
         if (message.contains("401")) return "GitHub rejected this token. Check it and try again.";
         if (message.contains("403")) return "Access denied or API rate limit reached. Check token permissions.";
         return message;
+    }
+
+    private SecretKey getOrCreateKey() throws Exception {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (store.containsAlias(KEY_ALIAS)) return ((SecretKey) store.getKey(KEY_ALIAS, null));
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true).build());
+        return generator.generateKey();
+    }
+
+    private void saveToken(String token) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+        byte[] encrypted = cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .putString("token", Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply();
+    }
+
+    private String readSavedToken() throws Exception {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String iv = prefs.getString("iv", null), encrypted = prefs.getString("token", null);
+        if (iv == null || encrypted == null) return "";
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)));
+        return new String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), StandardCharsets.UTF_8);
     }
 
     private String shortError(Exception e) {
