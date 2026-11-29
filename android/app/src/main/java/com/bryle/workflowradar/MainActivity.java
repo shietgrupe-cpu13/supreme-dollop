@@ -1,6 +1,7 @@
 package com.bryle.workflowradar;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -26,8 +27,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.UnknownHostException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.security.KeyStore;
@@ -50,6 +55,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONException;
 
 public class MainActivity extends Activity {
     private static final int BG = Color.rgb(10, 17, 24);
@@ -65,6 +71,9 @@ public class MainActivity extends Activity {
     private static final int AMBER = Color.rgb(255, 198, 110);
     private static final String KEY_ALIAS = "workflow_radar_pat_key";
     private static final String PREFS = "workflow_radar_secure";
+    private static final String RUN_CACHE_PREFS = "workflow_radar_cache";
+    private static final int SAVE_ARTIFACT_REQUEST = 7401;
+    private File pendingArtifactFile;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final List<JSONObject> runs = new ArrayList<>();
@@ -92,7 +101,12 @@ public class MainActivity extends Activity {
         setContentView(buildScreen());
         try { tokenInMemory = readSavedToken(); } catch (Exception ignored) { tokenInMemory = ""; }
         if (!tokenInMemory.isEmpty()) setMessage("Encrypted token loaded. Add repos or discover them.", GREEN);
-        showEmptyState("Connect GitHub or add repositories below to see recent runs.");
+        restoreRunCache();
+        if (runs.isEmpty()) showEmptyState("Connect GitHub or add repositories below to see recent runs.");
+        else {
+            updatedView.setText("Saved results � refresh to check GitHub");
+            renderRuns();
+        }
     }
 
     @Override
@@ -100,6 +114,24 @@ public class MainActivity extends Activity {
         worker.shutdownNow();
         tokenInMemory = "";
         super.onDestroy();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == SAVE_ARTIFACT_REQUEST && resultCode == RESULT_OK && data != null && data.getData() != null && pendingArtifactFile != null) {
+            File file = pendingArtifactFile;
+            worker.execute(() -> {
+                try (InputStream in = new java.io.FileInputStream(file); OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                    if (out == null) throw new Exception("Could not open the selected save location.");
+                    byte[] buffer = new byte[8192]; int count;
+                    while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                    out.flush(); file.delete();
+                    runOnUiThread(() -> setMessage("Artifact saved successfully.", GREEN));
+                } catch (Exception e) { runOnUiThread(() -> setMessage("Could not save artifact: " + shortError(e), RED)); }
+                finally { pendingArtifactFile = null; }
+            });
+        }
     }
 
     private View buildScreen() {
@@ -262,7 +294,8 @@ public class MainActivity extends Activity {
                         setBusy(false, "No repositories found for this token.", AMBER);
                         return;
                     }
-                    startRunLoad(found);
+                    setBusy(false, "Choose which repositories to monitor.", GREEN);
+                    showRepositoryPicker(found);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> setBusy(false, friendlyError(e), RED));
@@ -285,7 +318,56 @@ public class MainActivity extends Activity {
             return;
         }
         hideKeyboard();
-        startRunLoad(names);
+        showRepositoryPicker(names);
+    }
+
+    private void showRepositoryPicker(List<String> names) {
+        if (names.isEmpty()) { setMessage("No repositories to select.", AMBER); return; }
+        boolean[] checked = new boolean[names.size()];
+        java.util.Arrays.fill(checked, true);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(5), dp(20), dp(4));
+        TextView subtitle = text("Choose the repositories to include. Only their latest 10 runs are checked.", 13, MUTED, false);
+        box.addView(subtitle, margin(0, 0, 0, 8));
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.END);
+        TextView all = text("Select all", 12, MINT, true);
+        TextView none = text("Clear", 12, MINT, true);
+        all.setPadding(dp(10), dp(9), dp(10), dp(9));
+        none.setPadding(dp(10), dp(9), dp(10), dp(9));
+        actions.addView(all); actions.addView(none);
+        box.addView(actions);
+        ScrollView listScroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < names.size(); i++) {
+            final int index = i;
+            android.widget.CheckBox item = new android.widget.CheckBox(this);
+            item.setText(names.get(i)); item.setTextColor(TEXT); item.setTextSize(13);
+            item.setButtonTintList(android.content.res.ColorStateList.valueOf(MINT));
+            item.setChecked(true); item.setPadding(dp(4), dp(3), dp(4), dp(3));
+            item.setOnCheckedChangeListener((button, value) -> checked[index] = value);
+            list.addView(item);
+            if (i < names.size() - 1) {
+                View divider = new View(this); divider.setBackgroundColor(LINE);
+                list.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+            }
+        }
+        listScroll.addView(list);
+        box.addView(listScroll, new LinearLayout.LayoutParams(-1, dp(Math.min(names.size(), 8) * 47)));
+        all.setOnClickListener(v -> { java.util.Arrays.fill(checked, true); for (int i=0;i<list.getChildCount();i++) if (list.getChildAt(i) instanceof android.widget.CheckBox) ((android.widget.CheckBox)list.getChildAt(i)).setChecked(true); });
+        none.setOnClickListener(v -> { java.util.Arrays.fill(checked, false); for (int i=0;i<list.getChildCount();i++) if (list.getChildAt(i) instanceof android.widget.CheckBox) ((android.widget.CheckBox)list.getChildAt(i)).setChecked(false); });
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Select repositories � " + names.size())
+                .setView(box).setNegativeButton("Cancel", (d, w) -> {}).setPositiveButton("Load selected", null).create();
+        dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+            List<String> selected = new ArrayList<>();
+            for (int i = 0; i < names.size(); i++) if (checked[i]) selected.add(names.get(i));
+            if (selected.isEmpty()) { setMessage("Select at least one repository to load.", AMBER); return; }
+            repositoriesField.setText(join(selected)); dialog.dismiss(); startRunLoad(selected);
+        }));
+        dialog.show();
+        dialog.getWindow().setBackgroundDrawable(shape(PANEL, LINE, 20));
     }
 
     private void startRunLoad(List<String> names) {
@@ -293,6 +375,7 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             List<JSONObject> collected = new ArrayList<>();
             List<String> errors = new ArrayList<>();
+            int succeeded = 0;
             final int total = names.size();
             for (int index = 0; index < total; index++) {
                 String name = names.get(index);
@@ -306,6 +389,7 @@ public class MainActivity extends Activity {
                     String[] parts = name.split("/", 2);
                     JSONObject response = request("/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs?per_page=10");
                     JSONArray items = response.optJSONArray("workflow_runs");
+                    succeeded++;
                     if (items == null) continue;
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject run = items.optJSONObject(i);
@@ -316,16 +400,22 @@ public class MainActivity extends Activity {
                     }
                 } catch (Exception e) {
                     errors.add(name + ": " + shortError(e));
+                    if (e instanceof UnknownHostException || (e.getCause() instanceof UnknownHostException)) break;
                 }
             }
             Collections.sort(collected, (a, b) -> b.optString("created_at").compareTo(a.optString("created_at")));
             if (collected.size() > 10) collected = new ArrayList<>(collected.subList(0, 10));
             final List<JSONObject> latestRuns = collected;
+            final int loadedRepos = succeeded;
             runOnUiThread(() -> {
-                runs.clear();
-                runs.addAll(latestRuns);
-                updatedView.setText("Updated " + DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.now()) + "  |  " + names.size() + " repos");
-                setBusy(false, errors.isEmpty() ? "Loaded latest " + runs.size() + " runs across " + names.size() + " repos." : errors.size() + " repo(s) could not load. " + errors.get(0), errors.isEmpty() ? GREEN : AMBER);
+                if (loadedRepos > 0) {
+                    runs.clear(); runs.addAll(latestRuns); saveRunCache();
+                    updatedView.setText("Updated " + DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()).withZone(ZoneId.systemDefault()).format(Instant.now()) + "  |  " + loadedRepos + " repos");
+                } else if (!runs.isEmpty()) {
+                    updatedView.setText("Offline � showing saved results");
+                }
+                String result = errors.isEmpty() ? "Loaded latest " + runs.size() + " runs across " + loadedRepos + " repos." : (loadedRepos == 0 ? "GitHub unavailable. " + (runs.isEmpty() ? "Check internet and retry." : "Showing last successful results.") : "Loaded " + loadedRepos + "/" + names.size() + " repos. " + errors.get(0));
+                setBusy(false, result, errors.isEmpty() ? GREEN : AMBER);
                 renderRuns();
             });
         });
@@ -449,11 +539,90 @@ public class MainActivity extends Activity {
         card.addView(text(detail, 10, MUTED, false), margin(0, 2, 0, 0));
         String timing = duration(run) + "  |  " + formatDate(run.optString("created_at", ""));
         card.addView(text(timing, 10, MUTED, false), margin(0, 5, 0, 0));
+        Button artifacts = button("Check artifacts  ", false);
+        LinearLayout.LayoutParams artifactParams = new LinearLayout.LayoutParams(-2, dp(38));
+        artifactParams.topMargin = dp(10);
+        card.addView(artifacts, artifactParams);
+        artifacts.setOnClickListener(v -> loadArtifacts(run, artifacts));
         card.setOnClickListener(v -> {
             String url = run.optString("html_url", "");
             if (!url.isEmpty()) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         });
         return card;
+    }
+
+    private void loadArtifacts(JSONObject run, Button button) {
+        if (tokenInMemory.isEmpty()) {
+            try { tokenInMemory = readSavedToken(); } catch (Exception ignored) { tokenInMemory = ""; }
+        }
+        button.setEnabled(false); button.setText("Checking.");
+        String repo = run.optString("radarRepo", "");
+        String id = run.optString("id", "");
+        worker.execute(() -> {
+            try {
+                String[] parts = repo.split("/", 2);
+                if (parts.length != 2 || id.isEmpty()) throw new Exception("Run details are incomplete.");
+                JSONObject response = request("/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs/" + enc(id) + "/artifacts?per_page=100");
+                JSONArray items = response.optJSONArray("artifacts");
+                List<JSONObject> available = new ArrayList<>();
+                if (items != null) for (int i=0;i<items.length();i++) {
+                    JSONObject artifact = items.optJSONObject(i);
+                    if (artifact != null && !artifact.optBoolean("expired", false)) available.add(artifact);
+                }
+                runOnUiThread(() -> {
+                    button.setEnabled(true); button.setText("Check artifacts  ");
+                    if (available.isEmpty()) { setMessage("This run has no available artifacts.", MUTED); return; }
+                    String[] labels = new String[available.size()];
+                    for (int i=0;i<available.size();i++) {
+                        JSONObject item = available.get(i);
+                        long bytes = item.optLong("size_in_bytes", 0);
+                        labels[i] = item.optString("name", "Artifact") + "  �  " + (bytes < 1024*1024 ? Math.max(1, bytes/1024) + " KB" : String.format(Locale.getDefault(), "%.1f MB", bytes/1024.0/1024.0));
+                    }
+                    new AlertDialog.Builder(this).setTitle("Run artifacts � " + available.size())
+                            .setItems(labels, (dialog, which) -> downloadArtifact(repo, id, available.get(which)))
+                            .setNegativeButton("Close", null).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> { button.setEnabled(true); button.setText("Check artifacts  "); setMessage("Artifact check failed: " + shortError(e), RED); });
+            }
+        });
+    }
+
+    private void downloadArtifact(String repo, String runId, JSONObject artifact) {
+        String[] parts = repo.split("/", 2);
+        if (parts.length != 2) return;
+        setMessage("Preparing " + artifact.optString("name", "artifact") + ".", BLUE);
+        worker.execute(() -> {
+            try {
+                String path = "/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs/" + enc(runId) + "/artifacts/" + enc(artifact.optString("id")) + "/zip";
+                HttpURLConnection connection = (HttpURLConnection) new URL("https://api.github.com" + path).openConnection();
+                connection.setInstanceFollowRedirects(false); connection.setConnectTimeout(15000); connection.setReadTimeout(30000);
+                connection.setRequestProperty("Accept", "application/vnd.github+json");
+                connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+                connection.setRequestProperty("User-Agent", "Workflow-Radar-Android");
+                connection.setRequestProperty("Authorization", "Bearer " + tokenInMemory);
+                int code = connection.getResponseCode();
+                String downloadUrl = connection.getHeaderField("Location");
+                connection.disconnect();
+                File output = new File(getCacheDir(), "artifact-" + artifact.optString("id") + ".zip");
+                if ((code == 301 || code == 302 || code == 303) && downloadUrl != null) {
+                    HttpURLConnection download = (HttpURLConnection) new URL(downloadUrl).openConnection();
+                    download.setConnectTimeout(20000); download.setReadTimeout(60000);
+                    try (InputStream in = download.getInputStream(); FileOutputStream out = new FileOutputStream(output)) {
+                        byte[] buffer = new byte[16384]; int count;
+                        while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                    } finally { download.disconnect(); }
+                } else throw new Exception("GitHub could not provide the artifact download (HTTP " + code + ").");
+                runOnUiThread(() -> {
+                    pendingArtifactFile = output;
+                    String name = artifact.optString("name", "workflow-artifact").replaceAll("[^A-Za-z0-9._-]", "_");
+                    Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    save.addCategory(Intent.CATEGORY_OPENABLE); save.setType("application/zip");
+                    save.putExtra(Intent.EXTRA_TITLE, name + ".zip");
+                    startActivityForResult(save, SAVE_ARTIFACT_REQUEST);
+                });
+            } catch (Exception e) { runOnUiThread(() -> setMessage("Download failed: " + shortError(e), RED)); }
+        });
     }
 
     private String status(JSONObject run) {
@@ -569,6 +738,23 @@ public class MainActivity extends Activity {
         return message.length() > 160 ? message.substring(0, 160) + "..." : message;
     }
 
+    private void saveRunCache() {
+        JSONArray array = new JSONArray();
+        for (JSONObject run : runs) array.put(run);
+        getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit().putString("runs", array.toString())
+                .putString("updated", updatedView.getText().toString()).apply();
+    }
+
+    private void restoreRunCache() {
+        try {
+            android.content.SharedPreferences prefs = getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE);
+            JSONArray array = new JSONArray(prefs.getString("runs", "[]"));
+            for (int i = 0; i < array.length(); i++) { JSONObject run = array.optJSONObject(i); if (run != null) runs.add(run); }
+            String updated = prefs.getString("updated", "");
+            if (!updated.isEmpty() && updatedView != null) updatedView.setText("Saved � " + updated);
+        } catch (Exception ignored) { runs.clear(); }
+    }
+
     private void setBusy(boolean busy, String message) { setBusy(busy, message, MUTED); }
 
     private void setBusy(boolean busy, String message, int color) {
@@ -641,6 +827,7 @@ public class MainActivity extends Activity {
         field.setPadding(dp(12), dp(10), dp(12), dp(10));
         field.setBackground(shape(PANEL_ALT, LINE, 13));
         if (!multiline) field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        else field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         return field;
     }
 
