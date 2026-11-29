@@ -51,7 +51,9 @@ import java.time.Instant;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -81,9 +83,11 @@ public class MainActivity extends Activity {
     private static final String RUN_CACHE_PREFS = "workflow_radar_cache";
     private static final int SAVE_ARTIFACT_REQUEST = 7401;
     private File pendingArtifactFile;
+    private static boolean crashHandlerInstalled;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final List<JSONObject> runs = new ArrayList<>();
+    private final Deque<String> diagnosticLogs = new ArrayDeque<>();
     private String tokenInMemory = "";
     private String currentFilter = "all";
     private String selectedRepo = "";
@@ -123,6 +127,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installCrashLogHandler();
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         getWindow().getDecorView().setSystemUiVisibility(0);
@@ -132,6 +137,8 @@ public class MainActivity extends Activity {
         repositoriesField.setText(getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("selected_repos", ""));
         restoreRunCache();
         restoreGroups();
+        restoreDiagnosticLogs();
+        recordLog("App started; GitHub token excluded from diagnostics.");
         runSort = getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("run_sort", "newest");
         sortButton.setText(runSort.equals("newest") ? "Newest" : "Oldest");
         refreshGroupSwitch();
@@ -161,8 +168,9 @@ public class MainActivity extends Activity {
                     byte[] buffer = new byte[8192]; int count;
                     while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
                     out.flush(); file.delete();
+                    recordLog("Artifact saved successfully.");
                     runOnUiThread(() -> setMessage("Artifact saved successfully.", GREEN));
-                } catch (Exception e) { runOnUiThread(() -> setMessage("Could not save artifact: " + shortError(e), RED)); }
+                } catch (Exception e) { recordException("Could not save artifact", e); runOnUiThread(() -> setMessage("Could not save artifact: " + shortError(e), RED)); }
                 finally { pendingArtifactFile = null; }
             });
         }
@@ -339,7 +347,12 @@ public class MainActivity extends Activity {
             });
         }
         filterScroll.addView(filters);
-        activityCard.addView(filterScroll, margin(0, 0, 0, 10));
+        activityCard.addView(filterScroll, margin(0, 0, 0, 8));
+        TextView logPrivacy = text("Share recent diagnostics to help investigate errors. Repository names may be included; your token is excluded.", 10, MUTED, false);
+        activityCard.addView(logPrivacy, margin(0, 0, 0, 4));
+        Button shareLogsButton = button("Share logs", false);
+        activityCard.addView(shareLogsButton, new LinearLayout.LayoutParams(-1, dp(42)));
+        shareLogsButton.setOnClickListener(v -> shareDiagnosticLogs());
         TextView firstChip = (TextView) filters.getChildAt(0);
         firstChip.setTextColor(BG);
         firstChip.setBackground(shape(MINT, MINT, 24));
@@ -377,12 +390,14 @@ public class MainActivity extends Activity {
             return;
         }
         try { saveToken(candidate); tokenInMemory = candidate; tokenField.setText(""); }
-        catch (Exception e) { setMessage("Could not securely save token: " + shortError(e), RED); return; }
+        catch (Exception e) { recordException("Could not save token securely", e); setMessage("Could not securely save token: " + shortError(e), RED); return; }
+        recordLog("Repository discovery started.");
         setBusy(true, "Finding repositories you can access...");
         startProgress(10, "Discovering repositories");
         worker.execute(() -> {
             try {
                 List<String> found = fetchRepositories();
+                recordLog("Repository discovery completed; found " + found.size() + " repositories.");
                 runOnUiThread(() -> {
                     repositoriesField.setText(join(found));
                     refreshGroupSwitch();
@@ -395,6 +410,7 @@ public class MainActivity extends Activity {
                     showRepositoryPicker(found);
                 });
             } catch (Exception e) {
+                recordException("Repository discovery failed", e);
                 runOnUiThread(() -> setBusy(false, friendlyError(e), RED));
             }
         });
@@ -473,6 +489,7 @@ public class MainActivity extends Activity {
     }
 
     private void startRunLoad(List<String> names) {
+        recordLog("Workflow refresh started for " + names.size() + " repositories.");
         setBusy(true, "Loading recent workflow runs...");
         startProgress(names.size(), "Preparing repository list");
         worker.execute(() -> {
@@ -487,6 +504,7 @@ public class MainActivity extends Activity {
                 updateProgress(completed, total, "Checking " + name);
                 if (!name.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")) {
                     errors.add(name + ": invalid owner/repository");
+                    recordLog("Skipped invalid repository entry.");
                     continue;
                 }
                 try {
@@ -495,6 +513,7 @@ public class MainActivity extends Activity {
                     JSONArray items = response.optJSONArray("workflow_runs");
                     succeeded++;
                     successfulRepos.add(name);
+                    recordLog("Loaded " + (items == null ? 0 : items.length()) + " recent runs for " + name + ".");
                     if (items == null) continue;
                     for (int i = 0; i < items.length(); i++) {
                         JSONObject run = items.optJSONObject(i);
@@ -505,6 +524,7 @@ public class MainActivity extends Activity {
                     }
                 } catch (Exception e) {
                     errors.add(name + ": " + shortError(e));
+                    recordException("Run request failed for " + name, e);
                     if (e instanceof UnknownHostException || (e.getCause() instanceof UnknownHostException)) break;
                 }
             }
@@ -531,6 +551,7 @@ public class MainActivity extends Activity {
                 String result = errors.isEmpty() ? "Loaded " + runs.size() + " runs - up to 10 for each of " + loadedRepos + " repos." : (loadedRepos == 0 ? "GitHub unavailable. " + (runs.isEmpty() ? "Check internet and retry." : "Showing last successful results.") : "Loaded " + loadedRepos + "/" + names.size() + " repos. " + errors.get(0));
                 long elapsed = Math.max(0, (System.currentTimeMillis() - progressStartedAt) / 1000);
                 result += " Finished in " + (elapsed / 60) + "m " + String.format(Locale.getDefault(), "%02d", elapsed % 60) + "s.";
+                recordLog("Workflow refresh finished: " + loadedRepos + "/" + names.size() + " repositories; " + runs.size() + " cached runs.");
                 setBusy(false, result, errors.isEmpty() ? GREEN : AMBER);
                 renderRuns();
             });
@@ -896,6 +917,7 @@ public class MainActivity extends Activity {
         }
         button.setEnabled(false); button.setText("Checking.");
         String repo = run.optString("radarRepo", "");
+        recordLog("Checking artifacts for " + repo + " run #" + run.optString("run_number", "?") + ".");
         String id = run.optString("id", "");
         worker.execute(() -> {
             try {
@@ -908,6 +930,7 @@ public class MainActivity extends Activity {
                     JSONObject artifact = items.optJSONObject(i);
                     if (artifact != null && !artifact.optBoolean("expired", false)) available.add(artifact);
                 }
+                recordLog("Artifact check completed for " + repo + " run #" + run.optString("run_number", "?") + ": " + available.size() + " available.");
                 runOnUiThread(() -> {
                     button.setEnabled(true); button.setText("Artifacts");
                     if (available.isEmpty()) { setMessage("This run has no available artifacts.", MUTED); return; }
@@ -922,6 +945,7 @@ public class MainActivity extends Activity {
                             .setNegativeButton("Close", null).show();
                 });
             } catch (Exception e) {
+                recordException("Artifact check failed for " + repo, e);
                 runOnUiThread(() -> { button.setEnabled(true); button.setText("Artifacts"); setMessage("Artifact check failed: " + shortError(e), RED); });
             }
         });
@@ -931,6 +955,7 @@ public class MainActivity extends Activity {
         String[] parts = repo.split("/", 2);
         if (parts.length != 2) return;
         setMessage("Preparing " + artifact.optString("name", "artifact") + ".", BLUE);
+        recordLog("Artifact download requested: " + artifact.optString("name", "artifact") + " from " + repo + " run " + runId + ".");
         worker.execute(() -> {
             try {
                 String path = "/repos/" + enc(parts[0]) + "/" + enc(parts[1]) + "/actions/runs/" + enc(runId) + "/artifacts/" + enc(artifact.optString("id")) + "/zip";
@@ -960,7 +985,7 @@ public class MainActivity extends Activity {
                     save.putExtra(Intent.EXTRA_TITLE, name + ".zip");
                     startActivityForResult(save, SAVE_ARTIFACT_REQUEST);
                 });
-            } catch (Exception e) { runOnUiThread(() -> setMessage("Download failed: " + shortError(e), RED)); }
+            } catch (Exception e) { recordException("Artifact download failed", e); runOnUiThread(() -> setMessage("Download failed: " + shortError(e), RED)); }
         });
     }
 
@@ -1075,6 +1100,88 @@ public class MainActivity extends Activity {
     private String shortError(Exception e) {
         String message = e.getMessage() == null ? "Request failed" : e.getMessage();
         return message.length() > 160 ? message.substring(0, 160) + "..." : message;
+    }
+
+    private void installCrashLogHandler() {
+        if (crashHandlerInstalled) return;
+        crashHandlerInstalled = true;
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try { recordException("Uncaught app error on " + thread.getName(), error); } catch (Throwable ignored) { }
+            if (previous != null) previous.uncaughtException(thread, error);
+        });
+    }
+
+    private synchronized void recordLog(String message) {
+        String clean = redactSensitive(message == null ? "" : message);
+        String entry = Instant.now().toString() + "  " + clean;
+        diagnosticLogs.addLast(entry);
+        while (diagnosticLogs.size() > 200) diagnosticLogs.removeFirst();
+        JSONArray array = new JSONArray();
+        for (String line : diagnosticLogs) array.put(line);
+        while (array.toString().length() > 100000 && !diagnosticLogs.isEmpty()) {
+            diagnosticLogs.removeFirst();
+            array = new JSONArray();
+            for (String line : diagnosticLogs) array.put(line);
+        }
+        getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).edit()
+                .putString("diagnostic_logs", array.toString()).apply();
+    }
+
+    private void recordException(String context, Throwable error) {
+        String details = android.util.Log.getStackTraceString(error);
+        if (details.length() > 12000) details = details.substring(0, 12000) + "\n[stack trace truncated]";
+        recordLog(context + "\n" + details);
+    }
+
+    private String redactSensitive(String value) {
+        String clean = value;
+        if (!tokenInMemory.isEmpty()) clean = clean.replace(tokenInMemory, "[REDACTED TOKEN]");
+        clean = clean.replaceAll("(?i)(github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+)", "[REDACTED TOKEN]");
+        clean = clean.replaceAll("(?i)(authorization\\s*[:=]\\s*(?:bearer\\s+)?)[^\\s,;]+", "$1[REDACTED]");
+        return clean;
+    }
+
+    private void restoreDiagnosticLogs() {
+        try {
+            String raw = getSharedPreferences(RUN_CACHE_PREFS, MODE_PRIVATE).getString("diagnostic_logs", "[]");
+            JSONArray saved = new JSONArray(raw);
+            for (int i = Math.max(0, saved.length() - 200); i < saved.length(); i++) {
+                String line = redactSensitive(saved.optString(i, ""));
+                if (!line.isEmpty()) diagnosticLogs.addLast(line);
+            }
+        } catch (Exception ignored) {
+            diagnosticLogs.clear();
+        }
+    }
+
+    private synchronized void shareDiagnosticLogs() {
+        recordLog("User opened the diagnostic log share sheet.");
+        StringBuilder report = new StringBuilder();
+        report.append("Workflow Radar diagnostics\n");
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            report.append("App: ").append(info.versionName).append(" (versionCode ").append(info.versionCode).append(")\n");
+        } catch (Exception ignored) { report.append("App version: unavailable\n"); }
+        report.append("Android: ").append(android.os.Build.VERSION.RELEASE)
+                .append(" (API ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
+        report.append("Device: ").append(android.os.Build.MANUFACTURER).append(" ")
+                .append(android.os.Build.MODEL).append("\n");
+        report.append("Selected group: ").append(selectedGroup.isEmpty() ? "All repositories" : selectedGroup).append("\n");
+        report.append("Selected repository: ").append(selectedRepo.isEmpty() ? "All in group" : selectedRepo).append("\n");
+        report.append("Cached runs: ").append(runs.size()).append("\n");
+        report.append("GitHub token: excluded\n\n--- Recent diagnostics ---\n");
+        for (String line : diagnosticLogs) report.append(redactSensitive(line)).append('\n');
+        Intent share = new Intent(Intent.ACTION_SEND);
+        share.setType("text/plain");
+        share.putExtra(Intent.EXTRA_SUBJECT, "Workflow Radar diagnostic logs");
+        share.putExtra(Intent.EXTRA_TEXT, report.toString());
+        try {
+            startActivity(Intent.createChooser(share, "Share diagnostic logs"));
+        } catch (Exception e) {
+            recordException("Could not open the share sheet", e);
+            setMessage("Could not open Android's share menu.", RED);
+        }
     }
 
     private void saveRunCache() {
